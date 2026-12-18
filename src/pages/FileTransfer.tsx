@@ -77,6 +77,8 @@ export function FileTransfer() {
   // Active transmissions and history
   const [transmissions, setTransmissions] = useState<Record<string, Transmission>>({});
   const [history, setHistory] = useState<HistoryRecord[]>([]);
+  const [refreshingHistory, setRefreshingHistory] = useState(false);
+  const historyRequestIdRef = useRef(0);
 
   // Overlay request modal
   const [pendingFriendRequest, setPendingFriendRequest] = useState<PendingRequest | null>(null);
@@ -151,11 +153,19 @@ export function FileTransfer() {
   };
 
   const loadHistory = async () => {
+    const requestId = ++historyRequestIdRef.current;
+    setRefreshingHistory(true);
     try {
       const records = await invoke<HistoryRecord[]>('get_history_records');
-      setHistory(records);
+      if (requestId === historyRequestIdRef.current) {
+        setHistory(records);
+      }
     } catch (e) {
       console.error('Failed to load transfer history:', e);
+    } finally {
+      if (requestId === historyRequestIdRef.current) {
+        setRefreshingHistory(false);
+      }
     }
   };
 
@@ -249,6 +259,7 @@ export function FileTransfer() {
               delete next[transfer_id];
               return next;
             });
+            loadHistory();
           }),
 
           // 6. Send started listener
@@ -306,6 +317,7 @@ export function FileTransfer() {
               delete next[transfer_id];
               return next;
             });
+            loadHistory();
           }),
 
           // 9. Send error listener
@@ -317,6 +329,7 @@ export function FileTransfer() {
               return next;
             });
             showToast(t('Failed') + `: ${error_message}`, true);
+            loadHistory();
           }),
 
           // 10. Send rejected listener
@@ -328,6 +341,7 @@ export function FileTransfer() {
               return next;
             });
             showToast(t('Friend Request Rejected') + `: ${reason}`, true);
+            loadHistory();
           }),
 
           // 11. Receive error listener
@@ -339,6 +353,7 @@ export function FileTransfer() {
               return next;
             });
             showToast(`${t('Receive failed')}: ${error_message}`, true);
+            loadHistory();
           })
         ];
 
@@ -987,27 +1002,38 @@ export function FileTransfer() {
                 <History className="w-4 h-4 text-indigo-400" />
                 {t('History')}
               </h2>
-              {history.length > 0 && (
+              <div className="flex items-center gap-3">
                 <button
-                  onClick={() => {
-                    setConfirmConfig({
-                      title: t('Clear History'),
-                      message: t('Are you sure you want to clear all history records?'),
-                      onConfirm: async () => {
-                        try {
-                          await invoke('clear_history_records');
-                          loadHistory();
-                        } catch (e) {
-                          console.error(e);
-                        }
-                      }
-                    });
-                  }}
-                  className="text-xs th-text-muted hover:th-text transition-colors font-medium"
+                  onClick={loadHistory}
+                  disabled={refreshingHistory}
+                  className="text-xs th-text-muted hover:th-text transition-colors font-medium flex items-center gap-1 disabled:opacity-50"
+                  title={t('Refresh')}
                 >
-                  {t('Clear')}
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshingHistory ? 'animate-spin' : ''}`} />
+                  {t('Refresh')}
                 </button>
-              )}
+                {history.length > 0 && (
+                  <button
+                    onClick={() => {
+                      setConfirmConfig({
+                        title: t('Clear History'),
+                        message: t('Are you sure you want to clear all history records?'),
+                        onConfirm: async () => {
+                          try {
+                            await invoke('clear_history_records');
+                            loadHistory();
+                          } catch (e) {
+                            console.error(e);
+                          }
+                        }
+                      });
+                    }}
+                    className="text-xs th-text-muted hover:th-text transition-colors font-medium"
+                  >
+                    {t('Clear')}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto space-y-2 pr-1 max-h-[400px]">

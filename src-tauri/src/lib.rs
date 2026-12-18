@@ -558,6 +558,19 @@ fn open_file(path: String) -> Result<(), String> {
     Ok(())
 }
 
+// Helper to create a Command that hides console windows on Windows.
+fn new_silent_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 // Helper to retrieve the local path to Pandoc in mtool's local application directory.
 fn get_internal_pandoc_path(app_handle: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let app_dir = app_handle.path().app_data_dir()
@@ -569,38 +582,43 @@ fn get_internal_pandoc_path(app_handle: &tauri::AppHandle) -> Result<std::path::
 
 #[tauri::command]
 async fn check_pandoc(app_handle: tauri::AppHandle) -> Result<String, String> {
-    // 1. Check internal storage path
-    if let Ok(internal_path) = get_internal_pandoc_path(&app_handle) {
-        if internal_path.exists() {
-            let output = std::process::Command::new(&internal_path)
-                .arg("--version")
-                .output();
-            if let Ok(out) = output {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    if let Some(first_line) = stdout.lines().next() {
-                        return Ok(format!("internal:{}", first_line));
+    let internal_path = get_internal_pandoc_path(&app_handle).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        // 1. Check internal storage path
+        if let Some(internal_path) = internal_path {
+            if internal_path.exists() {
+                let output = new_silent_command(&internal_path)
+                    .arg("--version")
+                    .output();
+                if let Ok(out) = output {
+                    if out.status.success() {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        if let Some(first_line) = stdout.lines().next() {
+                            return format!("internal:{}", first_line);
+                        }
                     }
                 }
             }
         }
-    }
 
-    // 2. Check system PATH
-    let output = std::process::Command::new("pandoc")
-        .arg("--version")
-        .output();
-    
-    if let Ok(out) = output {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(first_line) = stdout.lines().next() {
-                return Ok(format!("system:{}", first_line));
+        // 2. Check system PATH
+        let output = new_silent_command("pandoc")
+            .arg("--version")
+            .output();
+        
+        if let Ok(out) = output {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Some(first_line) = stdout.lines().next() {
+                    return format!("system:{}", first_line);
+                }
             }
         }
-    }
 
-    Ok("not_installed".to_string())
+        "not_installed".to_string()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -850,7 +868,7 @@ async fn run_pandoc_convert(
             "pandoc".to_string()
         };
 
-        let mut cmd = std::process::Command::new(pandoc_bin);
+        let mut cmd = new_silent_command(pandoc_bin);
         
         // Explicitly set working directory to input file's parent directory to avoid
         // "permission denied (Read-only file system)" when inheriting Tauri's App bundle path on macOS,
@@ -1356,6 +1374,9 @@ pub fn run() {
             let db_path = get_db_path();
             if let Err(e) = init_db(&db_path) {
                 eprintln!("[mtool] failed to init db in setup: {}", e);
+            }
+            if let Err(e) = file_transfer::init_transfer_db() {
+                eprintln!("[mtool] failed to init transfer db in setup: {}", e);
             }
 
             let engine = IndexEngine::new_with_db(db_path.clone());

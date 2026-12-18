@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 use rayon::prelude::*;
 
@@ -89,12 +89,17 @@ impl IndexEngine {
 // 跨平台数据库路径
 // ---------------------------------------------------------------------------
 
-pub fn get_db_path() -> String {
+/// 获取 mtool 应用数据目录（例如 macOS: ~/Library/Application Support/mtool，Windows: %APPDATA%\mtool）
+pub fn get_app_data_dir() -> PathBuf {
     let data_dir = dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."));
     let app_dir = data_dir.join("mtool");
     std::fs::create_dir_all(&app_dir).ok();
-    app_dir.join("mtool_index.db").to_string_lossy().to_string()
+    app_dir
+}
+
+pub fn get_db_path() -> String {
+    get_app_data_dir().join("mtool_index.db").to_string_lossy().to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +192,46 @@ pub fn set_last_built_at(db_path: &str, ts: u64) {
 // 跨平台跳过目录逻辑
 // ---------------------------------------------------------------------------
 
+/// 规范化路径用于目录前缀比对（兼容 Windows 大小写及 \\?\ 扩展前缀）
+fn normalize_path_for_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw.trim_end_matches('/').to_string()
+    }
+}
+
+/// 判断路径是否位于 mtool 自身数据目录下，防止 watcher 监听数据库 WAL 文件引发自激写锁死循环
+fn is_mtool_data_path(path: &Path) -> bool {
+    static APP_DATA_PREFIX: OnceLock<String> = OnceLock::new();
+    let app_dir_norm = APP_DATA_PREFIX.get_or_init(|| normalize_path_for_prefix(&get_app_data_dir()));
+    if app_dir_norm.is_empty() {
+        return false;
+    }
+    let candidate = normalize_path_for_prefix(path);
+    if candidate == *app_dir_norm {
+        return true;
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    candidate.len() > app_dir_norm.len()
+        && candidate.starts_with(app_dir_norm.as_str())
+        && candidate.as_bytes().get(app_dir_norm.len()) == Some(&(sep as u8))
+}
+
 pub fn should_skip_path(path: &Path) -> bool {
+    // 跳过 mtool 自身应用数据目录（含 SQLite 数据库与 WAL/SHM 文件）
+    if is_mtool_data_path(path) {
+        return true;
+    }
+
     let path_str = path.to_string_lossy();
 
     #[cfg(target_os = "macos")]

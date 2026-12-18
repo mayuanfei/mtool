@@ -402,6 +402,7 @@ const translations = {
     'Are you sure you want to clear all history records?': 'Are you sure you want to clear all history records?',
     'Confirm': 'Confirm',
     'Receive failed': 'Receive failed',
+    'Refresh': 'Refresh',
     
     // Pandoc Document Converter
     'Doc Converter': 'Doc Converter',
@@ -846,6 +847,7 @@ const translations = {
     'Are you sure you want to clear all history records?': '确定要清空所有传输历史记录吗？',
     'Confirm': '确认',
     'Receive failed': '接收失败',
+    'Refresh': '刷新',
 
     // Pandoc Document Converter
     'Doc Converter': '文档转换器',

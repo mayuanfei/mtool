@@ -2,6 +2,19 @@
 
 所有关键版本的更新历史都将记录于此文件中。
 
+## [1.4.4] - 2026-12-18
+
+### 🛠️ 核心修复与稳定性增强 (Fixes & Stability)
+
+- **局域网文件传输历史独立持久化与自动刷新彻底修复（根治接收记录偶发丢失不显示问题）**：
+  - **独立传输历史数据库 `mtool_transfer.db`**：将 `transfer_history` 从文件搜索索引库 `mtool_index.db` 彻底剥离至独立 SQLite 数据库（启用 WAL 模式与 10 秒 `busy_timeout`），启动时自动一次性无损迁移既有历史记录，杜绝与文件搜索索引竞争写锁及重建/禁用索引时误删历史记录。
+  - **终结文件搜索监听器自激写锁死循环**：在跨平台 `should_skip_path` 中统一跳过 `mtool` 自身应用数据目录（兼容 Windows 大小写及 `\\?\` 扩展路径前缀），防止 `start_fs_watcher` 持续监听并反复索引数据库 WAL/SHM 文件引发的写锁占用。
+  - **可靠落库与事件时序加固**：移除传输记录写入时的静默吞错，增加退避重试与 `spawn_blocking` 异步隔离；调整为先完成历史落库再派发 `recv-success` / `send-success` / `send-rejected` 与 `history-updated` 事件，避免前端抢先查询漏读。
+  - **前端防乱序覆盖与手动刷新兜底**：为历史记录拉取增加请求序号防并发乱序覆盖，在传输结束事件中同步触发兜底刷新，并在历史记录标题栏新增「刷新」按钮。
+
+- **文档转换器 Windows 控制台黑框闪现修复**：
+  - **静默执行 Pandoc 子进程**：在 Windows 环境下为 `check_pandoc`（内置及系统 PATH 检测）与 `run_pandoc_convert` 统一附加 `CREATE_NO_WINDOW (0x08000000)` 进程创建标志，并将环境检测移入 `spawn_blocking`，彻底消除打开文档转换器或执行转换时一闪而过的 cmd 控制台窗口。
+
 ## [1.4.3] - 2026-09-29
 
 ### 🛠️ 核心修复与体验优化 (Fixes & Playback Integrity)

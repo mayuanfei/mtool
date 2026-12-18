@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 use tokio::sync::oneshot;
@@ -6,8 +8,29 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
+
+const TRANSFER_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS transfer_history (
+    id          TEXT PRIMARY KEY,
+    direction   TEXT NOT NULL,
+    filename    TEXT NOT NULL,
+    filesize    INTEGER NOT NULL,
+    peer_name   TEXT NOT NULL,
+    peer_ip     TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    timestamp   INTEGER NOT NULL,
+    save_path   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_history_timestamp ON transfer_history(timestamp DESC);
+CREATE TABLE IF NOT EXISTS transfer_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
+static TRANSFER_DB_READY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +46,231 @@ pub struct HistoryRecord {
     pub save_path: Option<String>,
 }
 
+/// 获取局域网传输独立数据库路径（mtool_transfer.db）
+pub fn get_transfer_db_path() -> PathBuf {
+    crate::file_search::get_app_data_dir().join("mtool_transfer.db")
+}
+
+/// 打开并确保传输历史数据库结构就绪
+fn open_transfer_db_at(db_path: &Path) -> Result<Connection, String> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create transfer db dir: {}", e))?;
+    }
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;",
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute_batch(TRANSFER_SCHEMA_SQL)
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+/// 将旧版存放在 mtool_index.db 中的传输历史一次性无损迁移到 mtool_transfer.db
+fn migrate_legacy_history_between(
+    transfer_db_path: &Path,
+    legacy_db_path: &Path,
+) -> Result<usize, String> {
+    let mut target = open_transfer_db_at(transfer_db_path)?;
+
+    // 已迁移过则直接返回，避免清空历史后旧数据复活
+    let already_migrated = target
+        .query_row(
+            "SELECT value FROM transfer_meta WHERE key = 'migrated_from_index_db'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if already_migrated {
+        return Ok(0);
+    }
+
+    if !legacy_db_path.exists() {
+        target
+            .execute(
+                "INSERT OR REPLACE INTO transfer_meta (key, value) VALUES ('migrated_from_index_db', '1')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+
+    let legacy = Connection::open(legacy_db_path)
+        .map_err(|e| format!("Failed to open legacy index db: {}", e))?;
+    let _ = legacy.busy_timeout(Duration::from_secs(3));
+
+    let has_table = legacy
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transfer_history'",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+
+    let mut legacy_records = Vec::new();
+    if has_table {
+        let mut stmt = legacy
+            .prepare(
+                "SELECT id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path
+                 FROM transfer_history",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(HistoryRecord {
+                    id: row.get(0)?,
+                    direction: row.get(1)?,
+                    filename: row.get(2)?,
+                    filesize: row.get(3)?,
+                    peer_name: row.get(4)?,
+                    peer_ip: row.get(5)?,
+                    status: row.get(6)?,
+                    timestamp: row.get(7)?,
+                    save_path: row.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            if let Ok(record) = r {
+                legacy_records.push(record);
+            }
+        }
+    }
+
+    let tx = target.transaction().map_err(|e| e.to_string())?;
+    let mut migrated_count = 0usize;
+    for record in &legacy_records {
+        let affected = tx
+            .execute(
+                "INSERT OR IGNORE INTO transfer_history
+                 (id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    record.id,
+                    record.direction,
+                    record.filename,
+                    record.filesize,
+                    record.peer_name,
+                    record.peer_ip,
+                    record.status,
+                    record.timestamp,
+                    record.save_path,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        migrated_count += affected;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO transfer_meta (key, value) VALUES ('migrated_from_index_db', '1')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(migrated_count)
+}
+
+/// 初始化传输历史独立数据库并按需迁移旧历史记录
+pub fn init_transfer_db() -> Result<usize, String> {
+    let transfer_db_path = get_transfer_db_path();
+    let legacy_db_path = PathBuf::from(crate::file_search::get_db_path());
+    let migrated = migrate_legacy_history_between(&transfer_db_path, &legacy_db_path)?;
+    TRANSFER_DB_READY.store(true, Ordering::Release);
+    Ok(migrated)
+}
+
+/// 确保传输历史数据库已完成初始化与一次性迁移
+fn ensure_transfer_db_ready() {
+    if !TRANSFER_DB_READY.load(Ordering::Acquire) {
+        if let Err(e) = init_transfer_db() {
+            eprintln!("[mtool transfer] init/migrate transfer db failed: {}", e);
+        }
+    }
+}
+
+/// 向指定数据库写入一条传输历史记录（带退避重试）
+fn insert_history_record_at(
+    db_path: &Path,
+    id: &str,
+    direction: &str,
+    filename: &str,
+    filesize: u64,
+    peer_name: &str,
+    peer_ip: &str,
+    status: &str,
+    save_path: Option<&str>,
+) -> Result<(), String> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let retry_delays_ms = [100u64, 200, 400];
+    let mut last_err = String::new();
+    for attempt in 0..=retry_delays_ms.len() {
+        let write_res = open_transfer_db_at(db_path).and_then(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO transfer_history (id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        });
+        match write_res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e;
+                if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// 从指定数据库读取全部传输历史记录（按时间倒序）
+fn query_history_records_at(db_path: &Path) -> Result<Vec<HistoryRecord>, String> {
+    let conn = open_transfer_db_at(db_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path
+             FROM transfer_history
+             ORDER BY timestamp DESC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(HistoryRecord {
+                id: row.get(0)?,
+                direction: row.get(1)?,
+                filename: row.get(2)?,
+                filesize: row.get(3)?,
+                peer_name: row.get(4)?,
+                peer_ip: row.get(5)?,
+                status: row.get(6)?,
+                timestamp: row.get(7)?,
+                save_path: row.get(8)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut records = Vec::new();
+    for r in rows {
+        if let Ok(record) = r {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
 pub fn insert_history_record(
     id: &str,
     direction: &str,
@@ -33,18 +281,19 @@ pub fn insert_history_record(
     status: &str,
     save_path: Option<&str>,
 ) -> Result<(), String> {
-    let db_path = crate::file_search::get_db_path();
-    let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    conn.execute(
-        "INSERT OR REPLACE INTO transfer_history (id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path],
-    ).map_err(|e| e.to_string())?;
-    Ok(())
+    ensure_transfer_db_ready();
+    let db_path = get_transfer_db_path();
+    insert_history_record_at(
+        &db_path,
+        id,
+        direction,
+        filename,
+        filesize,
+        peer_name,
+        peer_ip,
+        status,
+        save_path,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -493,16 +742,6 @@ async fn recv_file_task_inner(
 
     cleanup_guard.active = false;
 
-    app.emit("recv-success", serde_json::json!({
-        "transfer_id": transfer_id,
-        "save_path": target_path.to_string_lossy().to_string(),
-    })).ok();
-
-    {
-        let mut active = state.active_transfers.lock().await;
-        active.remove(&transfer_id);
-    }
-
     Ok(target_path.to_string_lossy().to_string())
 }
 
@@ -518,7 +757,7 @@ pub async fn recv_file_task(
 ) -> Result<(), String> {
     let res = recv_file_task_inner(
         app.clone(),
-        state,
+        state.clone(),
         transfer_id.clone(),
         stream,
         filename.clone(),
@@ -527,35 +766,77 @@ pub async fn recv_file_task(
         sender_ip.clone(),
     ).await;
 
+    {
+        let mut active = state.active_transfers.lock().await;
+        active.remove(&transfer_id);
+    }
+
+    // 先将传输历史可靠落库，再向前端派发完成与刷新事件，避免事件到达早于落库
     match &res {
         Ok(save_path) => {
-            let resolved_filename = std::path::Path::new(save_path)
+            let resolved_filename = Path::new(save_path)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or(filename);
-            let _ = insert_history_record(
-                &transfer_id,
-                "recv",
-                &resolved_filename,
-                filesize,
-                &sender_name,
-                &sender_ip,
-                "success",
-                Some(save_path),
-            );
+            let record_id = transfer_id.clone();
+            let record_peer_name = sender_name.clone();
+            let record_peer_ip = sender_ip.clone();
+            let record_save_path = save_path.clone();
+            let write_res = tauri::async_runtime::spawn_blocking(move || {
+                insert_history_record(
+                    &record_id,
+                    "recv",
+                    &resolved_filename,
+                    filesize,
+                    &record_peer_name,
+                    &record_peer_ip,
+                    "success",
+                    Some(&record_save_path),
+                )
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("[mtool transfer] failed to save recv success history ({}): {}", transfer_id, err);
+                }
+                Err(err) => {
+                    eprintln!("[mtool transfer] recv success history task join error ({}): {}", transfer_id, err);
+                }
+            }
+            app.emit("recv-success", serde_json::json!({
+                "transfer_id": transfer_id,
+                "save_path": save_path,
+            })).ok();
             app.emit("history-updated", ()).ok();
         }
         Err(_) => {
-            let _ = insert_history_record(
-                &transfer_id,
-                "recv",
-                &filename,
-                filesize,
-                &sender_name,
-                &sender_ip,
-                "failed",
-                None,
-            );
+            let record_id = transfer_id.clone();
+            let record_filename = filename.clone();
+            let record_peer_name = sender_name.clone();
+            let record_peer_ip = sender_ip.clone();
+            let write_res = tauri::async_runtime::spawn_blocking(move || {
+                insert_history_record(
+                    &record_id,
+                    "recv",
+                    &record_filename,
+                    filesize,
+                    &record_peer_name,
+                    &record_peer_ip,
+                    "failed",
+                    None,
+                )
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("[mtool transfer] failed to save recv failed history ({}): {}", transfer_id, err);
+                }
+                Err(err) => {
+                    eprintln!("[mtool transfer] recv failed history task join error ({}): {}", transfer_id, err);
+                }
+            }
             app.emit("history-updated", ()).ok();
         }
     }
@@ -595,10 +876,6 @@ async fn send_file_task_inner(
 
     if !accepted {
         let reason = resp["reason"].as_str().unwrap_or("Rejected by receiver").to_string();
-        app.emit("send-rejected", serde_json::json!({
-            "transfer_id": transfer_id,
-            "reason": reason,
-        })).ok();
         return Err(format!("Rejected: {}", reason));
     }
 
@@ -642,15 +919,6 @@ async fn send_file_task_inner(
 
     stream.flush().await.ok();
 
-    app.emit("send-success", serde_json::json!({
-        "transfer_id": transfer_id,
-    })).ok();
-
-    {
-        let mut active = state.active_transfers.lock().await;
-        active.remove(&transfer_id);
-    }
-
     Ok(())
 }
 
@@ -675,6 +943,11 @@ pub async fn send_file_task(
         filesize,
     ).await;
 
+    {
+        let mut active = state.active_transfers.lock().await;
+        active.remove(&transfer_id);
+    }
+
     let peer_name = {
         let conf = state.config.read().await;
         conf.trusted_peers.iter()
@@ -683,36 +956,80 @@ pub async fn send_file_task(
             .unwrap_or_else(|| receiver_ip.clone())
     };
 
+    // 先落库再发事件，确保前端刷新能立即读到记录
     match &res {
         Ok(_) => {
-            let _ = insert_history_record(
-                &transfer_id,
-                "send",
-                &filename,
-                filesize,
-                &peer_name,
-                &receiver_ip,
-                "success",
-                None,
-            );
+            let record_id = transfer_id.clone();
+            let record_filename = filename.clone();
+            let record_peer_name = peer_name.clone();
+            let record_peer_ip = receiver_ip.clone();
+            let write_res = tauri::async_runtime::spawn_blocking(move || {
+                insert_history_record(
+                    &record_id,
+                    "send",
+                    &record_filename,
+                    filesize,
+                    &record_peer_name,
+                    &record_peer_ip,
+                    "success",
+                    None,
+                )
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("[mtool transfer] failed to save send success history ({}): {}", transfer_id, err);
+                }
+                Err(err) => {
+                    eprintln!("[mtool transfer] send success history task join error ({}): {}", transfer_id, err);
+                }
+            }
+            app.emit("send-success", serde_json::json!({
+                "transfer_id": transfer_id,
+            })).ok();
             app.emit("history-updated", ()).ok();
         }
         Err(e) => {
-            let status = if e.starts_with("Rejected:") {
+            let rejected_reason = e.strip_prefix("Rejected:").map(|s| s.trim().to_string());
+            let status = if rejected_reason.is_some() {
                 "rejected"
             } else {
                 "failed"
             };
-            let _ = insert_history_record(
-                &transfer_id,
-                "send",
-                &filename,
-                filesize,
-                &peer_name,
-                &receiver_ip,
-                status,
-                None,
-            );
+            let record_id = transfer_id.clone();
+            let record_filename = filename.clone();
+            let record_peer_name = peer_name.clone();
+            let record_peer_ip = receiver_ip.clone();
+            let status_owned = status.to_string();
+            let write_res = tauri::async_runtime::spawn_blocking(move || {
+                insert_history_record(
+                    &record_id,
+                    "send",
+                    &record_filename,
+                    filesize,
+                    &record_peer_name,
+                    &record_peer_ip,
+                    &status_owned,
+                    None,
+                )
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("[mtool transfer] failed to save send {} history ({}): {}", status, transfer_id, err);
+                }
+                Err(err) => {
+                    eprintln!("[mtool transfer] send {} history task join error ({}): {}", status, transfer_id, err);
+                }
+            }
+            if let Some(reason) = rejected_reason {
+                app.emit("send-rejected", serde_json::json!({
+                    "transfer_id": transfer_id,
+                    "reason": reason,
+                })).ok();
+            }
             app.emit("history-updated", ()).ok();
         }
     }
@@ -995,51 +1312,149 @@ pub async fn delete_local_file(
 
 #[tauri::command]
 pub async fn get_history_records() -> Result<Vec<HistoryRecord>, String> {
-    let db_path = crate::file_search::get_db_path();
-    let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
-    let mut stmt = conn.prepare(
-        "SELECT id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path 
-         FROM transfer_history 
-         ORDER BY timestamp DESC"
-    ).map_err(|e| e.to_string())?;
-    
-    let rows = stmt.query_map([], |row| {
-        Ok(HistoryRecord {
-            id: row.get(0)?,
-            direction: row.get(1)?,
-            filename: row.get(2)?,
-            filesize: row.get(3)?,
-            peer_name: row.get(4)?,
-            peer_ip: row.get(5)?,
-            status: row.get(6)?,
-            timestamp: row.get(7)?,
-            save_path: row.get(8)?,
-        })
-    }).map_err(|e| e.to_string())?;
-    
-    let mut records = Vec::new();
-    for r in rows {
-        if let Ok(record) = r {
-            records.push(record);
-        }
-    }
-    Ok(records)
+    tauri::async_runtime::spawn_blocking(|| {
+        ensure_transfer_db_ready();
+        let db_path = get_transfer_db_path();
+        query_history_records_at(&db_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn delete_history_record(id: String) -> Result<(), String> {
-    let db_path = crate::file_search::get_db_path();
-    let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM transfer_history WHERE id = ?1", params![id])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_transfer_db_ready();
+        let db_path = get_transfer_db_path();
+        let conn = open_transfer_db_at(&db_path)?;
+        conn.execute("DELETE FROM transfer_history WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn clear_history_records() -> Result<(), String> {
-    let db_path = crate::file_search::get_db_path();
-    let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM transfer_history", [])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    tauri::async_runtime::spawn_blocking(|| {
+        ensure_transfer_db_ready();
+        let db_path = get_transfer_db_path();
+        let conn = open_transfer_db_at(&db_path)?;
+        conn.execute("DELETE FROM transfer_history", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_temp_dir(tag: &str) -> TempDirGuard {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = TEST_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mtool-transfer-test-{tag}-{nanos}-{seq}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    #[test]
+    fn insert_and_query_transfer_history_in_isolated_db() {
+        let dir = make_temp_dir("crud");
+        let db_path = dir.0.join("mtool_transfer.db");
+
+        insert_history_record_at(
+            &db_path,
+            "recv-1",
+            "recv",
+            "rtpay-ums.jar",
+            70_000_000,
+            "老马",
+            "172.17.236.59",
+            "success",
+            Some("/tmp/rtpay-ums.jar"),
+        )
+        .unwrap();
+
+        let records = query_history_records_at(&db_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "recv-1");
+        assert_eq!(records[0].direction, "recv");
+        assert_eq!(records[0].filename, "rtpay-ums.jar");
+        assert_eq!(records[0].filesize, 70_000_000);
+        assert_eq!(records[0].save_path.as_deref(), Some("/tmp/rtpay-ums.jar"));
+    }
+
+    #[test]
+    fn migrate_legacy_history_once_and_do_not_resurrect_after_clear() {
+        let dir = make_temp_dir("migrate");
+        let legacy_path = dir.0.join("mtool_index.db");
+        let transfer_path = dir.0.join("mtool_transfer.db");
+
+        // 构造包含旧版传输记录的 mtool_index.db
+        crate::file_search::init_db(legacy_path.to_str().unwrap()).unwrap();
+        let legacy_conn = Connection::open(&legacy_path).unwrap();
+        legacy_conn
+            .execute(
+                "INSERT INTO transfer_history (id, direction, filename, filesize, peer_name, peer_ip, status, timestamp, save_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    "legacy-1",
+                    "recv",
+                    "rtpay-ums-20261209.jar",
+                    69_400_000u64,
+                    "老马",
+                    "172.17.236.59",
+                    "success",
+                    1765241726000u64,
+                    "D:\\Desktop\\rongtong\\mtool\\rtpay-ums-20261209.jar",
+                ],
+            )
+            .unwrap();
+        drop(legacy_conn);
+
+        // 首次迁移应搬运 1 条记录
+        let migrated = migrate_legacy_history_between(&transfer_path, &legacy_path).unwrap();
+        assert_eq!(migrated, 1);
+
+        let records = query_history_records_at(&transfer_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "legacy-1");
+        assert_eq!(records[0].filename, "rtpay-ums-20261209.jar");
+
+        // 模拟用户清空历史后再次启动触发迁移，旧记录不应复活
+        let conn = open_transfer_db_at(&transfer_path).unwrap();
+        conn.execute("DELETE FROM transfer_history", []).unwrap();
+        drop(conn);
+
+        let migrated_again = migrate_legacy_history_between(&transfer_path, &legacy_path).unwrap();
+        assert_eq!(migrated_again, 0);
+        assert!(query_history_records_at(&transfer_path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn should_skip_path_excludes_mtool_app_data_databases() {
+        let app_dir = crate::file_search::get_app_data_dir();
+        assert!(crate::file_search::should_skip_path(&app_dir));
+        assert!(crate::file_search::should_skip_path(&app_dir.join("mtool_index.db")));
+        assert!(crate::file_search::should_skip_path(&app_dir.join("mtool_index.db-wal")));
+        assert!(crate::file_search::should_skip_path(&app_dir.join("mtool_transfer.db-shm")));
+    }
 }
