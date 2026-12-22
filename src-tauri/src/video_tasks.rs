@@ -163,6 +163,8 @@ struct RuntimeState {
     active: HashMap<String, ActiveCourse>,
     playback_tokens: HashMap<String, u64>,
     browser_tokens: HashMap<String, u64>,
+    // 记录由程序为文档/PPT 课件自动显示的播放窗口，切回视频或停止时收回后台
+    auto_shown_players: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -1485,6 +1487,14 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     }
 
     if (!shouldPlay) return;
+
+    // 文档/PPT 课件且无原生媒体时跳过 triggerPlayUI，避免后台轮询反复误点页面按钮或关闭弹窗
+    if (
+      allMedias.length === 0 &&
+      (state.currentCourseKind === "slides" || state.currentCourseKind === "material")
+    ) {
+      return;
+    }
 
     // 2. 如果已经有视频在正常播放中，绝不要触发任何点击，避免把正在播放的视频点暂停！
     if (isAnyMediaPlaying(docs)) {
@@ -4743,6 +4753,7 @@ async fn open_course(
     } else {
         ensure_browser_window(app, state, course.provider, true).await?
     };
+    sync_player_window_visibility(&window, state, course.provider, &course.kind, auto_play);
     let token = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
     {
         let mut runtime = state.runtime.lock().unwrap_or_else(|error| error.into_inner());
@@ -4843,6 +4854,89 @@ fn next_pending(
         .optional()
         .map_err(|error| error.to_string())?;
     id.map(|id| load_course(path, &id)).transpose()
+}
+
+// 判断课程是否属于依赖停留计时的文档/PPT 课件
+fn is_material_kind(kind: &str) -> bool {
+    kind == "slides" || kind == "material"
+}
+
+// 同步播放窗口可见性：文档/PPT 课件自动置为可见但不抢焦点，切回视频时收回托管窗口
+fn sync_player_window_visibility(
+    window: &tauri::WebviewWindow,
+    state: &VideoTaskState,
+    provider: Provider,
+    kind: &str,
+    auto_play: bool,
+) {
+    if !auto_play {
+        // 用户手动打开窗口时解除托管，后续不再自动隐藏
+        state
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .auto_shown_players
+            .remove(provider.key());
+        return;
+    }
+    if is_material_kind(kind) {
+        if !window.is_visible().unwrap_or(false) {
+            state
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .auto_shown_players
+                .insert(provider.key().to_string());
+        }
+        // 仅显示窗口并取消最小化，避免调用 set_focus 抢占用户当前焦点
+        let _ = window.unminimize();
+        let _ = window.show();
+        return;
+    }
+    let should_hide = state
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .auto_shown_players
+        .remove(provider.key());
+    if should_hide {
+        let _ = window.hide();
+    }
+}
+
+// 收回由程序为文档/PPT 课件自动显示的播放窗口
+fn hide_auto_shown_player(app: &AppHandle, state: &VideoTaskState, provider: Provider) {
+    let should_hide = state
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .auto_shown_players
+        .remove(provider.key());
+    if should_hide {
+        if let Some(window) = app.get_webview_window(&provider.player_label()) {
+            let _ = window.hide();
+        }
+    }
+}
+
+// 生成停滞跳过提示：文档/PPT 课件按百分比展示，视频按已播放分钟展示
+fn format_stall_error(
+    is_material: bool,
+    current_time: f64,
+    progress: f64,
+    stall_threshold: i64,
+) -> String {
+    let wait_mins = stall_threshold / 60;
+    if is_material {
+        let pct = progress.round().clamp(0.0, 100.0) as i64;
+        return format!(
+            "课程学习进度卡住超过{wait_mins}分钟未推进（停在约{pct}%），已自动跳过并开始播放下一门"
+        );
+    }
+    let mins = (current_time / 60.0).floor().max(0.0) as i64;
+    format!(
+        "课程学习进度卡住超过{wait_mins}分钟未推进（停在约{mins}分钟），已自动跳过并开始播放下一门"
+    )
 }
 
 fn pause_player(app: &AppHandle, state: &VideoTaskState, provider: Provider) {
@@ -5388,6 +5482,7 @@ fn pause_queue(app: &AppHandle, state: &VideoTaskState) -> Result<(), String> {
         .clone();
     for active in active_courses.values() {
         pause_player(app, state, active.provider);
+        hide_auto_shown_player(app, state, active.provider);
         persist_stopped_course(state.db_path.as_ref(), active, "paused", None)?;
         state
             .runtime
@@ -5648,23 +5743,16 @@ pub async fn tick_video_queue(
             }
 
             // 看门狗 3：播放中进度停滞检测（视频120秒，文档300秒宽容期），杜绝假完播谎报学时，统一标 attention 异常
-            let stall_threshold = {
-                let is_material = load_course(state.db_path.as_ref(), &active.course_id)
-                    .map(|c| c.kind == "material" || c.kind == "slides")
-                    .unwrap_or(false);
-                if is_material {
-                    300
-                } else {
-                    120
-                }
-            };
+            let is_material = load_course(state.db_path.as_ref(), &active.course_id)
+                .map(|c| is_material_kind(&c.kind))
+                .unwrap_or_else(|_| is_material_kind(&active.kind));
+            let stall_threshold = if is_material { 300 } else { 120 };
             if active.phase == "playing" && stall_duration >= stall_threshold {
                 pause_player(&app, state.inner(), active.provider);
                 let conn =
                     Connection::open(state.db_path.as_ref()).map_err(|error| error.to_string())?;
-                let mins = (active.current_time / 60.0).floor() as i64;
-                let wait_mins = stall_threshold / 60;
-                let last_error = format!("课程学习进度卡住超过{wait_mins}分钟未推进（停在约{mins}分钟），已自动跳过并开始播放下一门");
+                let last_error =
+                    format_stall_error(is_material, active.current_time, progress, stall_threshold);
                 conn.execute(
                     "UPDATE video_courses SET status='attention',progress=CASE WHEN ?2 > progress THEN ?2 ELSE progress END,last_error=?3,updated_at=?4 WHERE id=?1",
                     params![active.course_id, progress, last_error, now()],
@@ -5782,12 +5870,25 @@ pub async fn tick_video_queue(
         }
     }
 
-    let active_count = state
-        .runtime
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .active
-        .len();
+    let active_count = {
+        let runtime = state
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runtime.active.len()
+    };
+    // 本平台无活跃课程时，收回此前为文档/PPT 课件自动显示的托管窗口
+    for provider in [Provider::Ulearn, Provider::Merchant] {
+        let still_active = state
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+            .contains_key(provider.key());
+        if !still_active {
+            hide_auto_shown_player(&app, state.inner(), provider);
+        }
+    }
     if active_count == 0 && !any_started && next_pending(state.db_path.as_ref(), None)?.is_none() {
         let mut settings = state
             .settings
@@ -8217,5 +8318,41 @@ mod tests {
         // 验证商银学堂保持独立实现不受乐学脚本影响
         let merchant_click = course_click_script("商银课程", "", "", Provider::Merchant);
         assert!(!merchant_click.contains("stateCount > 1"));
+    }
+
+    #[test]
+    fn test_material_skip_trigger_play_ui_and_stall_error_format() {
+        let script = bridge_script(Provider::Merchant, 1.0, true);
+        // 1. 文档/PPT 课件无原生媒体时提前 return，跳过 triggerPlayUI
+        let skip_idx = script
+            .find("allMedias.length === 0 &&\n      (state.currentCourseKind === \"slides\" || state.currentCourseKind === \"material\")")
+            .expect("缺少文档/PPT 跳过 triggerPlayUI 的判断");
+        let trigger_call_idx = script
+            .find("triggerPlayUI(doc);")
+            .expect("缺少 triggerPlayUI 调用");
+        assert!(skip_idx < trigger_call_idx);
+
+        // 2. 文档/PPT 类型识别
+        assert!(is_material_kind("slides"));
+        assert!(is_material_kind("material"));
+        assert!(!is_material_kind("video"));
+        assert!(!is_material_kind("exam"));
+
+        // 3. 停滞报错文案区分百分比与分钟
+        let doc_err = format_stall_error(true, 79.12, 79.12, 300);
+        assert_eq!(
+            doc_err,
+            "课程学习进度卡住超过5分钟未推进（停在约79%），已自动跳过并开始播放下一门"
+        );
+        let doc_err_clamped = format_stall_error(true, 75.0, 120.0, 300);
+        assert_eq!(
+            doc_err_clamped,
+            "课程学习进度卡住超过5分钟未推进（停在约100%），已自动跳过并开始播放下一门"
+        );
+        let video_err = format_stall_error(false, 79.12, 13.0, 120);
+        assert_eq!(
+            video_err,
+            "课程学习进度卡住超过2分钟未推进（停在约1分钟），已自动跳过并开始播放下一门"
+        );
     }
 }

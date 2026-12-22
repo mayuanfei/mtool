@@ -2,6 +2,15 @@
 
 所有关键版本的更新历史都将记录于此文件中。
 
+## [1.4.5] - 2026-12-22
+
+### 🛠️ 核心修复与体验优化 (Fixes & Playback Integrity)
+
+- **YS 学堂等平台 PPT/文档课件后台停滞 5 分钟无推进问题修复**：
+  - **自动可见托管窗口（不主动 `set_focus`）**：在 `RuntimeState` 中新增 `auto_shown_players` 托管状态，自动刷 `slides` / `material` 类课件时跨平台调用 `unminimize()` 与 `show()` 保持播放窗口可见（兼容 macOS WKWebView 与 Windows WebView2），避免因隐藏窗口触发 `document.hidden` / 后台定时器节流导致平台停止累计学习进度；切回视频课程、暂停队列或平台无活跃课程时自动 `hide()` 收回后台，且不干扰用户手动打开的窗口。
+  - **消除文档/PPT 课件高频误点干扰**：在播放桥接脚本 `apply()` 中，当页面无原生 `<video>` / `<audio>` 元素且课程类型为 `slides` / `material` 时跳过 `triggerPlayUI`，避免后台轮询每 2.5 秒无差别点击“确定 / 继续 / 下一步 / 完成 / 提交”等按钮或误关弹窗（保留微交互保活与 PPT 自动翻页）。
+  - **修正停滞看门狗报错文案单位混用**：新增 `is_material_kind()` 与 `format_stall_error()`，文档/PPT 课件停滞跳过时准确展示百分比（如 `停在约79%`），不再将百分比误作秒数换算显示为 `停在约1分钟`；视频课程继续按已播放分钟展示。
+
 ## [1.4.4] - 2026-12-18
 
 ### 🛠️ 核心修复与稳定性增强 (Fixes & Stability)
