@@ -2,6 +2,15 @@
 
 所有关键版本的更新历史都将记录于此文件中。
 
+## [1.4.7] - 2026-12-30
+
+### 🛠️ 核心修复 (Fixes)
+
+- **彻底移除主动拖拽跳转播放进度逻辑，消除YS学堂防作弊警告弹窗**：
+  - 移除 `bridge_script` 的 `tryResumePlayback` 与 `update_media_script` 兜底分支中对 `media.currentTime` 的强制改写及 `player.seek` / `aliplayer.seek` / `videoPlayer.seek` 调用，续播交由平台原生处理，遵守企业禁止拖拽播放的学习规则。
+  - 将 `state.hasResumed` 固定保持为 `true`（初始化、`setResumeTarget`、`setCourse` 均不再重置为 `false`），消除每 2.5 秒轮询触发重复跳转与扣留正常 `timeupdate` 上报的问题。
+  - 保留后端内存进度单调递增与 SQLite 进度只增不减保护，以及 `v1.4.6` 的课程内多小节自动连播功能；在单元测试中增加硬约束，防止后续回归引入主动拖拽跳转代码。
+
 ## [1.4.6] - 2026-12-30
 
 ### 🚀 新功能与核心修复 (Features & Fixes)

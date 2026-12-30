@@ -524,7 +524,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     lastDocProgress: 0,
     targetResumeTime: 0,
     targetResumeProgress: 0,
-    hasResumed: false,
+    hasResumed: true,
     completedSubLessons: [],
     lastSubLessonKey: "",
     subLessonSwitchCount: 0,
@@ -1086,32 +1086,9 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
   };
 
   const tryResumePlayback = (media) => {
-    if (!media || state.hasResumed) return;
-    if (shouldSuppressOuterResumeSeek()) {
-      state.hasResumed = true;
-      return;
-    }
-    const targetSec = getTargetResumeSeconds(media);
-    if (targetSec <= 3.0) {
-      state.hasResumed = true;
-      return;
-    }
-    const dur = Number(media.duration) || 0;
-    if (dur <= 0 || isNaN(dur)) {
-      return;
-    }
-    const safeTarget = Math.max(0, Math.min(targetSec, dur - 1.5));
-    if (safeTarget > 3.0 && media.currentTime < safeTarget - 2.5) {
-      try {
-        media.currentTime = safeTarget;
-        state.hasResumed = true;
-        try { if (window.player && typeof window.player.seek === "function") window.player.seek(safeTarget); } catch (_) {}
-        try { if (window.aliplayer && typeof window.aliplayer.seek === "function") window.aliplayer.seek(safeTarget); } catch (_) {}
-        try { if (window.videoPlayer && typeof window.videoPlayer.seek === "function") window.videoPlayer.seek(safeTarget); } catch (_) {}
-      } catch (_) {}
-    } else if (media.currentTime >= safeTarget - 2.5) {
-      state.hasResumed = true;
-    }
+    // 遵守平台禁止拖拽播放规则，不再主动修改播放时间或调用播放器 seek 接口；续播交由平台原生处理
+    if (!media) return;
+    state.hasResumed = true;
   };
 
   const track = (media) => {
@@ -1924,7 +1901,8 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
       if (Math.abs(state.targetResumeTime - timeNum) > 1.0 || Math.abs(state.targetResumeProgress - progNum) > 0.5) {
         state.targetResumeTime = timeNum;
         state.targetResumeProgress = progNum;
-        state.hasResumed = false;
+        // 仅记录目标进度供状态同步，保持 hasResumed=true，绝不触发强制 seek 拖拽
+        state.hasResumed = true;
         persistCourseState();
       }
     }
@@ -1954,11 +1932,11 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     if (resumeTime !== undefined && resumeTime !== null && Number(resumeTime) >= 0) {
       state.targetResumeTime = Number(resumeTime);
       state.targetResumeProgress = Number(resumeProgress) || 0;
-      state.hasResumed = false;
+      state.hasResumed = true;
     } else if (!isSameTitle) {
       state.targetResumeTime = 0;
       state.targetResumeProgress = 0;
-      state.hasResumed = false;
+      state.hasResumed = true;
     }
     persistCourseState();
     dismissCompletionModal();
@@ -2260,9 +2238,6 @@ fn update_media_script(
                 media.defaultPlaybackRate = speed;
                 media.playbackRate = speed;
                 media.muted = muted;
-                if (resumeTime > 3.0 && media.currentTime < resumeTime - 2.5 && media.duration > 0) {{
-                  try {{ media.currentTime = Math.min(resumeTime, media.duration - 1.5); }} catch (_) {{}}
-                }}
                 if (autoPlay && media.paused && !media.ended) {{
                   media.muted = true;
                   media.play().catch(() => {{}});
@@ -6828,6 +6803,13 @@ mod tests {
 
         assert!(update.contains("window.__MTOOL_LEARNING_BRIDGE__.update(speed, muted, autoPlay, courseTitle, courseKind)"));
         assert!(update.contains("setResumeTarget(resumeTime, resumeProgress)"));
+
+        // 严禁主动拖拽修改播放时间或调用 seek()，防止触发平台防作弊弹窗
+        assert!(!bridge.contains("media.currentTime ="));
+        assert!(!bridge.contains(".seek("));
+        assert!(!update.contains("media.currentTime ="));
+        assert!(!update.contains(".seek("));
+        assert!(!bridge.contains("state.hasResumed = false;"));
     }
 
     #[test]
