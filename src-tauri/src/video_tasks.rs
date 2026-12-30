@@ -528,6 +528,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     completedSubLessons: [],
     lastSubLessonKey: "",
     subLessonSwitchCount: 0,
+    subLessonInitialClickCount: 0,
     subLessonSwitchingUntil: 0,
     lastFinishedSrc: "",
   };
@@ -951,6 +952,32 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     }
   };
 
+  const tryStartFirstSubLesson = () => {
+    // 课程详情封面页无原生 <video> 时，自动点击右侧首个未完成的可播小节进入播放器（不提前标已完成）
+    if (provider !== "merchant") return false;
+    if (state.currentCourseKind && state.currentCourseKind !== "video") return false;
+    if (state.subLessonSwitchingUntil && Date.now() < state.subLessonSwitchingUntil) return true;
+    if (state.subLessonInitialClickCount >= 6) return false;
+
+    const items = extractSubLessonItems();
+    if (!isNestedMultiSubLessonCourse(items)) return false;
+
+    const playable = items.filter((it) => it.playable);
+    const target =
+      playable.find((it) => it.key === state.lastSubLessonKey && !it.completed) ||
+      playable.find((it) => !it.completed);
+    if (!target) {
+      return false;
+    }
+
+    state.lastSubLessonKey = target.key;
+    state.subLessonInitialClickCount += 1;
+    state.subLessonSwitchingUntil = Date.now() + 8000;
+    persistCourseState();
+    clickSubLessonElement(target.el);
+    return true;
+  };
+
   const tryAdvanceToNextSubLesson = (media) => {
     if (provider !== "merchant") return false;
     if (state.currentCourseKind && state.currentCourseKind !== "video") return false;
@@ -1076,8 +1103,9 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     }
     const curSrc = String(media.currentSrc || media.src || "");
     const srcChanged = Boolean(curSrc && state.lastFinishedSrc && curSrc !== state.lastFinishedSrc);
+    const firstFromCover = !state.lastFinishedSrc && !media.ended;
     const restarted = !media.ended && media.currentTime < 2.0;
-    if (srcChanged || restarted) {
+    if (firstFromCover || srcChanged || restarted) {
       state.subLessonSwitchingUntil = 0;
       state.lastFinishedSrc = "";
       return true;
@@ -1544,6 +1572,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
 
     // 1.1 若页面中有原生视频/音频：以视频自身的实际播放进度为主！
     if (allMedias.length > 0) {
+      state.subLessonInitialClickCount = 0;
       // 必须排除上一门课程遗留下来的陈旧媒体，除非该媒体在当前课程中激活播放过
       const finishedMedia = allMedias.find((m) =>
         (!state.staleMedias.has(m) || state.activePlayedMedias.has(m)) && (
@@ -1872,6 +1901,11 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
       return;
     }
 
+    // 课程详情封面页尚无原生媒体时，优先自动点击右侧首个未完成的可播视频小节进入播放页
+    if (allMedias.length === 0 && tryStartFirstSubLesson()) {
+      return;
+    }
+
     // 2. 如果已经有视频在正常播放中，绝不要触发任何点击，避免把正在播放的视频点暂停！
     if (isAnyMediaPlaying(docs)) {
       return;
@@ -1919,6 +1953,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     state.completedSubLessons = [];
     state.lastSubLessonKey = "";
     state.subLessonSwitchCount = 0;
+    state.subLessonInitialClickCount = 0;
     state.subLessonSwitchingUntil = 0;
     state.lastFinishedSrc = "";
     state.activePlayedMedias = new WeakSet();
@@ -6106,7 +6141,7 @@ pub async fn tick_video_queue(
                     Connection::open(state.db_path.as_ref()).map_err(|error| error.to_string())?;
                 let last_error = "未检测到可播放的视频或页面加载超时，请打开课程检查";
                 conn.execute(
-                    "UPDATE video_courses SET status='attention',progress=0.0,last_error=?2,updated_at=?3 WHERE id=?1",
+                    "UPDATE video_courses SET status='attention',last_error=?2,updated_at=?3 WHERE id=?1",
                     params![active.course_id, last_error, now()],
                 )
                 .map_err(|error| error.to_string())?;
@@ -8746,6 +8781,7 @@ mod tests {
         let merchant_bridge = bridge_script(Provider::Merchant, 1.5, true);
         assert!(merchant_bridge.contains("isNestedMultiSubLessonCourse"));
         assert!(merchant_bridge.contains("tryAdvanceToNextSubLesson"));
+        assert!(merchant_bridge.contains("tryStartFirstSubLesson"));
         assert!(merchant_bridge.contains("handleMediaFinished"));
         assert!(merchant_bridge.contains("shouldSuppressOuterResumeSeek"));
         assert!(merchant_bridge.contains("report(\"sublesson\""));
