@@ -2,6 +2,18 @@
 
 所有关键版本的更新历史都将记录于此文件中。
 
+## [1.4.6] - 2026-12-30
+
+### 🚀 新功能与核心修复 (Features & Fixes)
+
+- **YS 学堂课程内多小节自动连播**：
+  - **支持外层培训专题下的嵌套多节视频课程**：在播放桥接脚本 `bridge_script` 中新增右侧章节目录识别（优先命中 `.course-detail-right-wrapper` / `章节（X）` 与 `.course-content-item`），当外层课程包含多个未完成视频小节时，播完当前小节自动点击下一节继续播放（向后顺序推进，必要时从头回头补齐），全部可播视频小节完成后才上报 `ended` 结束整门课。
+  - **防误伤与状态隔离**：若当前任务标题本身匹配右侧某个子小节（直接从播放页导入的单小节任务），保持由外层队列调度不抢跑；在嵌套多小节课程页内自动抑制外层总进度/总时长 Seek，跳过已完成小节及考试/问卷/线下课/纯文档；通过 `completedSubLessons`（持久化至 `sessionStorage`）、8 秒切换冷却期及 `staleMedias` 隔离避免重复切课或残留事件误触发。
+  - **新增 `sublesson` 事件联动后端看门狗重置**：在 `handle_bridge_title` 中收到 `sublesson` 切节事件时重置单节 `started_at`、`phase`、`last_progress_at`、`last_advanced_time`、`current_time` 与 `duration`，避免较短的下一小节触发看门狗饱和误完播或进度停滞告警。
+- **修复潜在运行时与防抖缺陷**：
+  - 将 `hasUnfinishedExam` 从 `apply()` 局部作用域提升至 `bridge_script` 顶层作用域，消除事件回调中可能触发的 `ReferenceError`。
+  - 将 `handle_bridge_title` 中 `event == "ended"` 的 8 秒防抖与伪造包丢弃检查提前至进度与时长更新之前，防止残留 `ended` 包污染刚重置的单节计时状态。
+
 ## [1.4.5] - 2026-12-22
 
 ### 🛠️ 核心修复与体验优化 (Fixes & Playback Integrity)

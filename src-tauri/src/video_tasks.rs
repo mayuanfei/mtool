@@ -525,6 +525,11 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     targetResumeTime: 0,
     targetResumeProgress: 0,
     hasResumed: false,
+    completedSubLessons: [],
+    lastSubLessonKey: "",
+    subLessonSwitchCount: 0,
+    subLessonSwitchingUntil: 0,
+    lastFinishedSrc: "",
   };
 
   try {
@@ -533,7 +538,24 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     if (cached.kind) state.currentCourseKind = String(cached.kind || "").trim();
     if (cached.resumeTime) state.targetResumeTime = Number(cached.resumeTime) || 0;
     if (cached.resumeProgress) state.targetResumeProgress = Number(cached.resumeProgress) || 0;
+    if (Array.isArray(cached.completedSubLessons)) {
+      state.completedSubLessons = cached.completedSubLessons.map((x) => String(x || "")).filter(Boolean);
+    }
+    if (cached.lastSubLessonKey) state.lastSubLessonKey = String(cached.lastSubLessonKey || "");
   } catch (_) {}
+
+  const persistCourseState = () => {
+    try {
+      sessionStorage.setItem("__mtool_current_course__", JSON.stringify({
+        title: state.currentCourseTitle,
+        kind: state.currentCourseKind,
+        resumeTime: state.targetResumeTime,
+        resumeProgress: state.targetResumeProgress,
+        completedSubLessons: state.completedSubLessons,
+        lastSubLessonKey: state.lastSubLessonKey,
+      }));
+    } catch (_) {}
+  };
 
   const setTitleMessage = (message) => {
     document.title = message;
@@ -644,8 +666,431 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     return 0;
   };
 
+  const normSubText = (value) => String(value || "").replace(/\s+/g, "").toLowerCase();
+
+  const cleanSubLessonTitle = (raw) => {
+    let t = String(raw || "").replace(/\s+/g, " ").trim();
+    t = t
+      .replace(/(?:学习)?进度\s*[:：]?\s*\d+(?:\.\d+)?%/gi, "")
+      .replace(/(?:学习时长|时长)\s*[:：]?\s*\d+\s*分钟/gi, "")
+      .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "")
+      .replace(/(?:\s+(?:视频|课件|文档|资料|手册|ppt课件|ppt|pptx|考试|测验|测试|问卷|未完成|已完成|已学完|已学习|未学习|学习中|已考试|未考试|待考试|去考试|合格|不合格|已通过|未通过|上次学习|正在学习|需本人处理|去学习|立即学习|开始学习|待播放|播放中|试看))+$/gi, "")
+      .trim();
+    return t;
+  };
+
+  const subLessonTitleFrom = (el) => {
+    if (!el) return "";
+    const titleEl = el.querySelector && el.querySelector("h1, h2, h3, h4, h5, [class*='title'], [class*='name']");
+    if (titleEl) {
+      const cls = String(titleEl.className || "").toLowerCase();
+      if (!/(tag|badge|status|btn|icon)/.test(cls)) {
+        const candidate = cleanSubLessonTitle(titleEl.innerText || titleEl.textContent);
+        if (candidate && candidate.length >= 2) return candidate;
+      }
+    }
+    const lines = String(el.innerText || el.textContent || "")
+      .split(/\n+/)
+      .map((l) => l.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    const valid = lines.find((line) => {
+      if (line.length < 2) return false;
+      if (/^(视频|视频课|课件|文档|资料|手册|ppt|pptx|考试|测验|问卷|已完成|未完成|未学习|已学习|学习中|上次学习|正在学习|播放中|待播放|试看|必修|选修|\d+分钟)$/i.test(line)) return false;
+      if (/^(?:学习)?进度\s*[:：]?\s*\d+(?:\.\d+)?%$/i.test(line)) return false;
+      if (/^(?:学习时长|时长)\s*[:：]/.test(line)) return false;
+      return true;
+    });
+    return cleanSubLessonTitle(valid || lines[0] || "");
+  };
+
+  const isSubLessonElementCompleted = (el, text) => {
+    const cleanText = String(text || "").replace(/\s+/g, " ").trim();
+    const progMatch = cleanText.match(/(?:学习)?进度\s*[:：]?\s*(\d+(?:\.\d+)?)%/i);
+    if (progMatch) {
+      return Number(progMatch[1]) >= 100;
+    }
+    if (/(学习中|播放中|未学习|未开始|待学习)/.test(cleanText) && !/(已完成|已学完|已学习|已考合格|已通过|100%)/.test(cleanText)) {
+      return false;
+    }
+    if (/(已完成|已学完|已学习|已考合格|考试合格|已通过|已考试|[✓✔☑✅])/.test(cleanText)) {
+      return true;
+    }
+    if (!el || !el.querySelectorAll) return false;
+    if (el.querySelector("[title*='完成'], [title*='已学完'], [title*='已学习'], [title*='已通过'], [aria-label*='完成'], [aria-label*='已学完'], [aria-label*='已学习'], [aria-label*='已通过']")) {
+      return true;
+    }
+    const nodes = [el, ...Array.from(el.querySelectorAll("i, span, em, svg, [class*='icon'], [class*='status'], [class*='state'], [class*='badge'], [class*='check'], [class*='finish'], [class*='success']"))];
+    for (const node of nodes) {
+      const cls = String((node.className && typeof node.className === "string" ? node.className : (node.getAttribute && node.getAttribute("class"))) || "").toLowerCase();
+      if (/(orange|warn|pending|unfinished|unfinish|not-finish|playing)/i.test(cls)) continue;
+      const hasDoneCls = /(^|[\s_-])(success|finish|finished|completed|complete)([\s_-]|$)/i.test(cls);
+      if (/(last-learn|current|active|xuanzhong|select)/i.test(cls) && !hasDoneCls) continue;
+      const style = String((node.getAttribute && (node.getAttribute("style") || node.getAttribute("stroke") || node.getAttribute("fill"))) || "").toLowerCase();
+      if (style.includes("rgb(255") || style.includes("rgba(255") || style.includes("#ff") || style.includes("#fa") || style.includes("#f6") || style.includes("#e6a23c") || style.includes("orange")) continue;
+      if (
+        /(^|[\s_-])(check|checked|checkmark|success|finish|finished|completed|complete|is-finish|is-complete|status-complete|state-complete)([\s_-]|$)/i.test(cls) ||
+        /(circle-check|check-circle|icon-check|icon-success|van-icon-success|el-icon-check|anticon-check)/i.test(cls)
+      ) {
+        return true;
+      }
+      if (node.tagName && node.tagName.toLowerCase() === "svg") {
+        const svgHtml = String(node.innerHTML || "").toLowerCase();
+        if (/(check|finish|success|wancheng)/i.test(svgHtml)) return true;
+      }
+    }
+    return false;
+  };
+
+  const isSubLessonElementActive = (el, text) => {
+    const cleanText = String(text || "").replace(/\s+/g, " ").trim();
+    if (/(上次学到|上次学习|正在学习|学习中|当前学习|播放中)/.test(cleanText)) {
+      return true;
+    }
+    if (!el) return false;
+    const isActiveNode = (node) => {
+      if (!node || !node.getAttribute) return false;
+      if (node.getAttribute("aria-selected") === "true") return true;
+      const cls = String((node.className && typeof node.className === "string" ? node.className : node.getAttribute("class")) || "").toLowerCase();
+      return /(^|[\s_-])(active|current|playing|selected|last-learn|ongoing)([\s_-]|$)/i.test(cls);
+    };
+    if (isActiveNode(el)) return true;
+    if (el.querySelector && el.querySelector(".active, .current, .playing, .selected, [aria-selected='true'], [class*='last-learn'], [class*='ongoing']")) {
+      return true;
+    }
+    return false;
+  };
+
+  const isSubLessonVideoPlayable = (el, title, text) => {
+    const combined = String(title || "") + " " + String(text || "");
+    const isTechTest = /(软件测试|压力测试|接口测试|性能测试|自动化测试|测试用例|测试开发|单元测试|测试方法|测试体系|测试流程|测试实战|测试理论)/.test(String(title || ""));
+    if (/(线下课|面授|面授课|现场培训|问卷|调查问卷|调研问卷|评价表|满意度评价)/.test(combined)) {
+      return false;
+    }
+    if (/(期末考试|结业考试|随堂测验|模拟考试|在线考试|阶段测验|课后测验|综合测试|结业测试|试卷)/.test(String(title || ""))) {
+      return false;
+    }
+    if (!isTechTest && /(?:^|\s)(考试|测验|试卷)(?:\s|$)/.test(combined)) {
+      return false;
+    }
+    const badgeEls = el && el.querySelectorAll ? Array.from(el.querySelectorAll("[class*='tag'], [class*='badge'], [class*='label'], [class*='type'], span, em, i")) : [];
+    const badgeTexts = badgeEls.map((b) => String(b.innerText || b.textContent || "").replace(/\s+/g, "").trim()).filter((t) => t.length >= 2 && t.length <= 10);
+    const hasVideoBadge = badgeTexts.some((t) => /^(视频|视频课)$/.test(t));
+    if (hasVideoBadge) return true;
+    const hasNonVideoBadge = badgeTexts.some((t) => /^(文档|资料|阅读材料|参考资料|手册|pdf|word|docx|课件|ppt|pptx|幻灯片|ppt课件|考试|测验|试卷|问卷|评价表|线下课|面授)$/i.test(t));
+    if (hasNonVideoBadge) return false;
+    return true;
+  };
+
+  const findSubLessonCatalog = () => {
+    const isOverview = (t) => /(原创作者|贡献者|学习人数|完成任务数|超越员工数|获必修学分|起止时间|有效时间|开课时间)/.test(t);
+    const isExcluded = (el) => !el || el.offsetWidth === 0 || el.offsetHeight === 0 || (el.closest && el.closest("nav, header, .prism-player, [class*='control-bar']"));
+    const rightWrappers = Array.from(document.querySelectorAll(".course-detail-right-wrapper, [class*='detail-right-wrapper'], [class*='detail-right']")).filter((el) => {
+      if (isExcluded(el)) return false;
+      const t = String(el.innerText || "").replace(/\s+/g, " ").trim();
+      return t.length >= 10 && !isOverview(t);
+    });
+    if (rightWrappers.length > 0) {
+      rightWrappers.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
+      return rightWrappers[0];
+    }
+    const headerPanels = Array.from(document.querySelectorAll("div, section, aside, ul")).filter((el) => {
+      if (isExcluded(el)) return false;
+      const t = String(el.innerText || "").replace(/\s+/g, " ").trim();
+      if (t.length < 20 || t.length > 25000 || isOverview(t)) return false;
+      return /(章节\s*[（(]?\d+[）)]?|课程目录|章节列表)/.test(t);
+    });
+    if (headerPanels.length > 0) {
+      headerPanels.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
+      return headerPanels[0];
+    }
+    const contentContainers = Array.from(document.querySelectorAll("div, section, aside, ul")).filter((el) => {
+      if (isExcluded(el)) return false;
+      return el.querySelectorAll(".course-content-item, [class*='content-item']").length >= 2;
+    });
+    if (contentContainers.length > 0) {
+      contentContainers.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
+      return contentContainers[0];
+    }
+    return null;
+  };
+
+  const extractSubLessonItems = () => {
+    if (provider !== "merchant") return [];
+    const panel = findSubLessonCatalog();
+    if (!panel) return [];
+    const nodeText = (el) => String((el && (el.innerText || el.textContent)) || "").replace(/\s+/g, " ").trim();
+    const isStageHeader = (el) => Boolean(el.matches && el.matches(".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header'], [class*='chapter-header']")) ||
+      Boolean(el.closest && el.closest(".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header']"));
+    const countSubNumbers = (text) => (String(text || "").match(/(?:^|\s)\d{1,2}\s*[.、-]\s*[^\d\s]/g) || []).length;
+
+    let candidates = Array.from(panel.querySelectorAll(".course-content-item, [class*='content-item'], li")).filter((el) => {
+      if (el.offsetWidth === 0 && el.offsetHeight === 0) return false;
+      if (isStageHeader(el)) return false;
+      const t = nodeText(el);
+      return t.length >= 2 && t.length <= 260 && !/^章节\s*[（(]?\d+[）)]?/.test(t);
+    });
+    if (candidates.length < 2) {
+      candidates = Array.from(panel.querySelectorAll("div, a, [class*='item'], [class*='lesson'], [class*='chapter'], [class*='section'], [class*='node']")).filter((el) => {
+        if (el.offsetWidth === 0 && el.offsetHeight === 0) return false;
+        if (isStageHeader(el)) return false;
+        const t = nodeText(el);
+        if (t.length < 4 || t.length > 260) return false;
+        if (/^(章节\s*[（(]?\d+[）)]?|目录|时长\s*[:：]|\d+\s*分钟$)/.test(t)) return false;
+        if (/^(视频|课件|文档|进度\s*[:：]?\s*\d+(?:\.\d+)?%|已完成|未完成|未学习|学习中|上次学习)$/i.test(t)) return false;
+        const hasNum = /^\d{1,2}\s*[.、-]/.test(t) || /^第\d+[讲节课步]/.test(t) || (/^\d{1,2}\s+[^\s]/.test(t) && t.length < 100);
+        if (!hasNum) return false;
+        if (countSubNumbers(t) > 1) return false;
+        return true;
+      });
+    }
+    const filtered = candidates.filter((el) => {
+      const t = nodeText(el);
+      if (countSubNumbers(t) > 1) return false;
+      const progCount = (t.match(/进度\s*[:：]?\s*\d+(?:\.\d+)?%/g) || []).length;
+      if (progCount > 1) return false;
+      return true;
+    });
+    const hasRichMeta = (t) => /(视频|课件|文档|ppt|pptx|考试|问卷|进度|%|分钟|已完成|未学习|学习中|上次学习)/i.test(t);
+    const dedupEls = filtered.filter((el) => {
+      const childMatch = filtered.some((other) => other !== el && el.contains(other));
+      if (childMatch) {
+        const selfText = nodeText(el);
+        const childHasRich = filtered.some((other) => other !== el && el.contains(other) && hasRichMeta(nodeText(other)));
+        return hasRichMeta(selfText) && !childHasRich;
+      }
+      const parentMatch = filtered.find((other) => other !== el && other.contains(el));
+      if (parentMatch) {
+        const parentText = nodeText(parentMatch);
+        const selfText = nodeText(el);
+        if (hasRichMeta(parentText) && !hasRichMeta(selfText)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const seenKeys = new Set();
+    const items = [];
+    dedupEls.forEach((el, idx) => {
+      const text = nodeText(el);
+      const title = subLessonTitleFrom(el);
+      if (!title || title.length < 2) return;
+      if (/^(章节\s*[（(]?\d+[）)]?|时长\s*[:：]|\d+\s*分钟$)/.test(title)) return;
+      let key = normSubText(title);
+      if (seenKeys.has(key)) {
+        key = key + "#" + idx;
+      }
+      seenKeys.add(key);
+      const completed = state.completedSubLessons.includes(key) || isSubLessonElementCompleted(el, text);
+      items.push({
+        el,
+        title,
+        key,
+        text,
+        completed,
+        active: isSubLessonElementActive(el, text),
+        playable: isSubLessonVideoPlayable(el, title, text),
+      });
+    });
+    return items;
+  };
+
+  const matchesSubLessonTitle = (itemTitle, expectedTitle) => {
+    const a = normSubText(itemTitle);
+    const b = normSubText(expectedTitle);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const idxA = String(itemTitle || "").trim().match(/^(\d{1,2})[\s.、-]/);
+    const idxB = String(expectedTitle || "").trim().match(/^(\d{1,2})[\s.、-]/);
+    if (idxA && idxB && parseInt(idxA[1], 10) !== parseInt(idxB[1], 10)) {
+      return false;
+    }
+    const baseA = normSubText(String(itemTitle || "").trim().replace(/^\d{1,2}[\s.、-]\s*/, ""));
+    const baseB = normSubText(String(expectedTitle || "").trim().replace(/^\d{1,2}[\s.、-]\s*/, ""));
+    if (baseA.length >= 4 && baseB.length >= 4 && Math.abs(baseA.length - baseB.length) <= 8) {
+      return baseA.includes(baseB) || baseB.includes(baseA);
+    }
+    return false;
+  };
+
+  const isNestedMultiSubLessonCourse = (items) => {
+    if (provider !== "merchant") return false;
+    if (state.currentCourseKind && state.currentCourseKind !== "video") return false;
+    if (!state.currentCourseTitle) return false;
+    const list = Array.isArray(items) ? items : extractSubLessonItems();
+    if (list.length < 2) return false;
+    // 若当前任务标题本身就匹配右侧某一个小节，说明用户是从播放页直接导入的单小节任务，交由外层队列调度，绝不抢跑连播
+    if (list.some((it) => matchesSubLessonTitle(it.title, state.currentCourseTitle))) {
+      return false;
+    }
+    return list.filter((it) => it.playable).length >= 2;
+  };
+
+  const shouldSuppressOuterResumeSeek = () => {
+    try {
+      return isNestedMultiSubLessonCourse();
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const clickSubLessonElement = (el) => {
+    if (!el) return;
+    try { el.scrollIntoView({ block: "center", behavior: "instant" }); } catch (_) {}
+    const titleNode = el.querySelector && el.querySelector("h1, h2, h3, h4, h5, [class*='title'], [class*='name'], a");
+    if (titleNode && titleNode !== el) {
+      simulateFullClick(titleNode);
+    }
+    simulateFullClick(el);
+    let parent = el.parentElement;
+    for (let d = 0; parent && parent !== document.body && d < 2; d++, parent = parent.parentElement) {
+      if (parent.matches && parent.matches("li, .course-content-item, [class*='content-item'], [class*='item']")) {
+        simulateFullClick(parent);
+        break;
+      }
+    }
+  };
+
+  const tryAdvanceToNextSubLesson = (media) => {
+    if (provider !== "merchant") return false;
+    if (state.currentCourseKind && state.currentCourseKind !== "video") return false;
+    if (state.subLessonSwitchingUntil && Date.now() < state.subLessonSwitchingUntil) return true;
+    if (state.subLessonSwitchCount >= 50) return false;
+
+    const items = extractSubLessonItems();
+    if (!isNestedMultiSubLessonCourse(items)) return false;
+
+    const playable = items.filter((it) => it.playable);
+    const currentItem =
+      playable.find((it) => it.key === state.lastSubLessonKey && !state.completedSubLessons.includes(it.key)) ||
+      playable.find((it) => it.active && !state.completedSubLessons.includes(it.key)) ||
+      playable.find((it) => !it.completed);
+
+    if (currentItem) {
+      if (!state.completedSubLessons.includes(currentItem.key)) {
+        state.completedSubLessons.push(currentItem.key);
+      }
+      currentItem.completed = true;
+    }
+
+    const curIdx = currentItem ? playable.indexOf(currentItem) : -1;
+    let nextItem = null;
+    for (let i = curIdx + 1; i < playable.length; i++) {
+      if (!playable[i].completed) {
+        nextItem = playable[i];
+        break;
+      }
+    }
+    if (!nextItem) {
+      for (let i = 0; i < curIdx; i++) {
+        if (!playable[i].completed) {
+          nextItem = playable[i];
+          break;
+        }
+      }
+    }
+
+    if (!nextItem) {
+      persistCourseState();
+      return false;
+    }
+
+    state.lastSubLessonKey = nextItem.key;
+    state.subLessonSwitchCount += 1;
+    state.subLessonSwitchingUntil = Date.now() + 8000;
+    state.lastFinishedSrc = media ? String(media.currentSrc || media.src || "") : "";
+    state.targetResumeTime = 0;
+    state.targetResumeProgress = 0;
+    state.hasResumed = true;
+    state.activePlayedMedias = new WeakSet();
+    try {
+      getAccessibleDocs().forEach((doc) => {
+        doc.querySelectorAll("video, audio").forEach((m) => {
+          state.staleMedias.add(m);
+        });
+      });
+    } catch (_) {}
+    persistCourseState();
+
+    const doneCount = playable.filter((it) => it.completed).length;
+    report("sublesson", { currentTime: doneCount, duration: playable.length });
+    clickSubLessonElement(nextItem.el);
+    window.setTimeout(() => apply(true), 800);
+    return true;
+  };
+
+  // 0.3 检测银联乐学课程大纲中是否包含未完成的结业考试或测验（提升至顶层作用域供事件回调与轮询共用）
+  const hasUnfinishedExam = () => {
+    if (provider !== "ulearn") return false;
+    const examDocs = typeof getAccessibleDocs === "function" ? getAccessibleDocs() : [document];
+    for (const doc of examDocs) {
+      try {
+        const examActionBtns = Array.from(doc.querySelectorAll("button, a, [role='button'], [class*='btn']")).filter((b) => {
+          if (!b || b.offsetWidth === 0 || b.offsetHeight === 0) return false;
+          const t = (b.innerText || b.value || b.textContent || "").replace(/\s+/g, "");
+          return /^(开始考试|进入考试|参加考试|立即考试|去考试|开始答题|去答题|进行考试)$/.test(t);
+        });
+        if (examActionBtns.length > 0) return true;
+
+        const items = Array.from(doc.querySelectorAll("div, li, tr, [class*='item'], [class*='node'], [class*='chapter'], [class*='card']"));
+        for (const item of items) {
+          if (item.children && item.children.length > 6) continue;
+          const text = (item.innerText || item.textContent || "").replace(/\s+/g, " ").trim();
+          if (text.length > 150) continue;
+          if (/(结业考试|课程结业考试|课程考试|综合测试|随堂测验|综合测验|随堂测试|试卷总分|通过要求|参加考试|进入考试|开始考试|去考试)/.test(text)) {
+            const hasCheck = !!item.querySelector(".anticon-check, .el-icon-check, svg, [class*='check'], [class*='finish'], [class*='success']");
+            const hasPassedText = /(已通过|已合格|已完成|成绩\s*[:：]?\s*\d+)/.test(text);
+            if (!hasCheck && !hasPassedText) {
+              return true;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    return false;
+  };
+
+  const handleMediaFinished = (media) => {
+    if (!media) return false;
+    if (state.staleMedias.has(media) && !state.activePlayedMedias.has(media)) {
+      return false;
+    }
+    if (state.subLessonSwitchingUntil && Date.now() < state.subLessonSwitchingUntil) {
+      return true;
+    }
+    if (hasUnfinishedExam()) {
+      report("exam_required", media);
+      return true;
+    }
+    if (tryAdvanceToNextSubLesson(media)) {
+      return true;
+    }
+    report("ended", media);
+    return true;
+  };
+
+  const isSwitchedMediaReady = (media) => {
+    if (!media) return false;
+    if (!state.subLessonSwitchingUntil || Date.now() >= state.subLessonSwitchingUntil) {
+      return true;
+    }
+    const curSrc = String(media.currentSrc || media.src || "");
+    const srcChanged = Boolean(curSrc && state.lastFinishedSrc && curSrc !== state.lastFinishedSrc);
+    const restarted = !media.ended && media.currentTime < 2.0;
+    if (srcChanged || restarted) {
+      state.subLessonSwitchingUntil = 0;
+      state.lastFinishedSrc = "";
+      return true;
+    }
+    return false;
+  };
+
   const tryResumePlayback = (media) => {
     if (!media || state.hasResumed) return;
+    if (shouldSuppressOuterResumeSeek()) {
+      state.hasResumed = true;
+      return;
+    }
     const targetSec = getTargetResumeSeconds(media);
     if (targetSec <= 3.0) {
       state.hasResumed = true;
@@ -681,7 +1126,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     ["play", "playing"].forEach((name) => {
       media.addEventListener(name, () => {
         tryResumePlayback(media);
-        if (!state.staleMedias.has(media) || media.currentTime < 2.0) {
+        if (isSwitchedMediaReady(media) && (!state.staleMedias.has(media) || media.currentTime < 2.0)) {
           state.staleMedias.delete(media);
           state.activePlayedMedias.add(media);
         }
@@ -691,24 +1136,19 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     ["pause", "ended", "error"].forEach((name) => {
       media.addEventListener(name, () => {
         if (name === "ended") {
-          if (state.staleMedias.has(media) && !state.activePlayedMedias.has(media)) {
-            return;
-          }
-          if (hasUnfinishedExam()) {
-            report("exam_required", media);
-            return;
-          }
+          handleMediaFinished(media);
+          return;
         }
         report(name, media);
       }, true);
     });
     media.addEventListener("timeupdate", () => {
       tryResumePlayback(media);
-      const targetSec = getTargetResumeSeconds(media);
+      const targetSec = shouldSuppressOuterResumeSeek() ? 0 : getTargetResumeSeconds(media);
       if (!state.hasResumed && targetSec > 3.0 && media.currentTime < targetSec - 2.5) {
         return;
       }
-      if (isMediaReallyAdvancing(media) && (!state.staleMedias.has(media) || media.currentTime < 2.0)) {
+      if (isMediaReallyAdvancing(media) && isSwitchedMediaReady(media) && (!state.staleMedias.has(media) || media.currentTime < 2.0)) {
         state.staleMedias.delete(media);
         state.activePlayedMedias.add(media);
       }
@@ -717,14 +1157,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
         report("timeupdate", media);
       }
       if (media.ended || (media.duration > 5 && media.currentTime >= media.duration - 0.8)) {
-        if (state.staleMedias.has(media) && !state.activePlayedMedias.has(media)) {
-          return;
-        }
-        if (hasUnfinishedExam()) {
-          report("exam_required", media);
-          return;
-        }
-        report("ended", media);
+        handleMediaFinished(media);
       }
     }, true);
     media.addEventListener("ratechange", () => {
@@ -1105,36 +1538,6 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
       return false;
     };
 
-    // 0.3 检测银联乐学课程大纲中是否包含未完成的结业考试或测验
-    const hasUnfinishedExam = () => {
-      if (provider !== "ulearn") return false;
-      for (const doc of docs) {
-        try {
-          const examActionBtns = Array.from(doc.querySelectorAll("button, a, [role='button'], [class*='btn']")).filter((b) => {
-            if (!b || b.offsetWidth === 0 || b.offsetHeight === 0) return false;
-            const t = (b.innerText || b.value || b.textContent || "").replace(/\s+/g, "");
-            return /^(开始考试|进入考试|参加考试|立即考试|去考试|开始答题|去答题|进行考试)$/.test(t);
-          });
-          if (examActionBtns.length > 0) return true;
-
-          const items = Array.from(doc.querySelectorAll("div, li, tr, [class*='item'], [class*='node'], [class*='chapter'], [class*='card']"));
-          for (const item of items) {
-            if (item.children && item.children.length > 6) continue;
-            const text = (item.innerText || item.textContent || "").replace(/\s+/g, " ").trim();
-            if (text.length > 150) continue;
-            if (/(结业考试|课程结业考试|课程考试|综合测试|随堂测验|综合测验|随堂测试|试卷总分|通过要求|参加考试|进入考试|开始考试|去考试)/.test(text)) {
-              const hasCheck = !!item.querySelector(".anticon-check, .el-icon-check, svg, [class*='check'], [class*='finish'], [class*='success']");
-              const hasPassedText = /(已通过|已合格|已完成|成绩\s*[:：]?\s*\d+)/.test(text);
-              if (!hasCheck && !hasPassedText) {
-                return true;
-              }
-            }
-          }
-        } catch (_) {}
-      }
-      return false;
-    };
-
     if (hasExpiredOrEndedNotice()) {
       report("error", { currentTime: 0, duration: 0 });
       return;
@@ -1153,7 +1556,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
         if (media.muted !== state.muted && !media.paused) {
           try { media.muted = state.muted; } catch (_) {}
         }
-        const targetSec = getTargetResumeSeconds(media);
+        const targetSec = shouldSuppressOuterResumeSeek() ? 0 : getTargetResumeSeconds(media);
         if (!state.hasResumed && targetSec > 3.0 && media.currentTime < targetSec - 2.5) {
           // 续播尚未完成，暂不上报未就绪的时间
         } else if (media.duration > 0 && !media.paused) {
@@ -1173,11 +1576,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
         )
       );
       if (finishedMedia) {
-        if (hasUnfinishedExam()) {
-          report("exam_required", finishedMedia);
-          return;
-        }
-        report("ended", finishedMedia);
+        handleMediaFinished(finishedMedia);
         return;
       }
     } else {
@@ -1526,14 +1925,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
         state.targetResumeTime = timeNum;
         state.targetResumeProgress = progNum;
         state.hasResumed = false;
-        try {
-          sessionStorage.setItem("__mtool_current_course__", JSON.stringify({
-            title: state.currentCourseTitle,
-            kind: state.currentCourseKind,
-            resumeTime: state.targetResumeTime,
-            resumeProgress: state.targetResumeProgress,
-          }));
-        } catch (_) {}
+        persistCourseState();
       }
     }
   };
@@ -1546,6 +1938,11 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     if (cleanKind) state.currentCourseKind = cleanKind;
     state.lastDocProgress = 0;
     state.pageLoadedAt = Date.now();
+    state.completedSubLessons = [];
+    state.lastSubLessonKey = "";
+    state.subLessonSwitchCount = 0;
+    state.subLessonSwitchingUntil = 0;
+    state.lastFinishedSrc = "";
     state.activePlayedMedias = new WeakSet();
     try {
       getAccessibleDocs().forEach((doc) => {
@@ -1563,14 +1960,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
       state.targetResumeProgress = 0;
       state.hasResumed = false;
     }
-    try {
-      sessionStorage.setItem("__mtool_current_course__", JSON.stringify({
-        title: state.currentCourseTitle,
-        kind: state.currentCourseKind,
-        resumeTime: state.targetResumeTime,
-        resumeProgress: state.targetResumeProgress,
-      }));
-    } catch (_) {}
+    persistCourseState();
     dismissCompletionModal();
   };
 
@@ -4020,12 +4410,28 @@ fn handle_bridge_title(
             let mut state = runtime.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(active) = state.active.get_mut(provider.key()) {
                 active.last_media_at = now();
-                if current_time > active.last_advanced_time + 0.1 {
-                    active.last_advanced_time = current_time;
-                    active.last_progress_at = now();
+                if event == "sublesson" {
+                    // 课程内切换至下一小节时重置单节计时与时长，避免较短小节触发看门狗误完播或停滞告警
+                    let ts = now();
+                    active.started_at = ts;
+                    active.phase = "opening".to_string();
+                    active.phase_since = ts;
+                    active.last_progress_at = ts;
+                    active.last_advanced_time = 0.0;
+                    active.current_time = 0.0;
+                    active.duration = 0.0;
+                    return true;
                 }
                 // 校验伪造包：视频课程绝不接受来自文档探测的 100|100 伪造包
                 let is_fake_doc_packet_for_video = active.kind == "video" && ((current_time == 100.0 && duration == 100.0) || (active.duration > 120.0 && duration <= 100.0));
+                // 刚打开课程或刚切小节不到 8 秒内收到的 ended 视为残留噪点，先丢弃以免污染当前进度与时长
+                if event == "ended" && (now() - active.started_at < 8 || is_fake_doc_packet_for_video) {
+                    return true;
+                }
+                if current_time > active.last_advanced_time + 0.1 && !is_fake_doc_packet_for_video {
+                    active.last_advanced_time = current_time;
+                    active.last_progress_at = now();
+                }
                 if !is_fake_doc_packet_for_video {
                     // 防倒退保护：视频播放进度单调递增，绝不接受比已有进度更小的倒退时间（防止重新开播冲掉已学进度）
                     if current_time > 0.0 && current_time >= active.current_time {
@@ -4036,10 +4442,6 @@ fn handle_bridge_title(
                     }
                 }
                 if event == "ended" {
-                    // 刚打开课程不到 8 秒就收到 ended，说明是上一门课的残留事件或旧弹窗，予以忽略防抖！
-                    if now() - active.started_at < 8 || is_fake_doc_packet_for_video {
-                        return true;
-                    }
                     // 防早退：如果视频时长大于 30 秒且当前播放时间小于时长的 80%，拒绝将其转入 ended 完播
                     if active.duration > 30.0 && active.current_time < active.duration * 0.8 {
                         return true;
@@ -8354,5 +8756,81 @@ mod tests {
             video_err,
             "课程学习进度卡住超过2分钟未推进（停在约1分钟），已自动跳过并开始播放下一门"
         );
+    }
+
+    #[test]
+    fn test_sublesson_autoplay_bridge_and_backend_reset() {
+        // 1. 校验桥接脚本包含多小节目录探测、单节防抢跑、外层续播抑制与 sublesson 上报
+        let merchant_bridge = bridge_script(Provider::Merchant, 1.5, true);
+        assert!(merchant_bridge.contains("isNestedMultiSubLessonCourse"));
+        assert!(merchant_bridge.contains("tryAdvanceToNextSubLesson"));
+        assert!(merchant_bridge.contains("handleMediaFinished"));
+        assert!(merchant_bridge.contains("shouldSuppressOuterResumeSeek"));
+        assert!(merchant_bridge.contains("report(\"sublesson\""));
+        assert!(merchant_bridge.contains("completedSubLessons"));
+        assert!(merchant_bridge.contains("lastSubLessonKey"));
+
+        // 2. 校验后端收到 sublesson 事件后彻底重置单节计时与时长，避免较短的下一小节误触看门狗
+        let captures = Arc::new(Mutex::new(CaptureExchange::default()));
+        let runtime = Arc::new(Mutex::new(RuntimeState::default()));
+        let old_ts = now() - 600;
+        {
+            let mut r = runtime.lock().unwrap();
+            r.active.insert("merchant".to_string(), ActiveCourse {
+                course_id: "c-multi".into(),
+                topic_id: "t-ai".into(),
+                provider: Provider::Merchant,
+                kind: "video".into(),
+                course_title: "通用文字类AI工具".into(),
+                started_at: old_ts,
+                phase: "playing".into(),
+                phase_since: old_ts,
+                last_media_at: old_ts,
+                last_progress_at: old_ts,
+                last_advanced_time: 1200.0,
+                current_time: 1200.0,
+                duration: 1200.0,
+            });
+        }
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|sublesson|1|3",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        {
+            let r = runtime.lock().unwrap();
+            let act = r.active.get("merchant").unwrap();
+            assert_eq!(act.phase, "opening");
+            assert_eq!(act.current_time, 0.0);
+            assert_eq!(act.duration, 0.0);
+            assert_eq!(act.last_advanced_time, 0.0);
+            assert!(act.started_at > old_ts);
+        }
+
+        // 3. 切节刚发生不到 8 秒内的残留 ended 包被防抖丢弃
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|ended|1200|1200",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        assert_eq!(runtime.lock().unwrap().active.get("merchant").unwrap().phase, "opening");
+
+        // 4. 下一小节（更短：900 秒）从 1.5 秒正常起播，不应被旧时长 1200 秒触发饱和完播或停滞
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|timeupdate|1.5|900",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        {
+            let r = runtime.lock().unwrap();
+            let act = r.active.get("merchant").unwrap();
+            assert_eq!(act.phase, "playing");
+            assert_eq!(act.current_time, 1.5);
+            assert_eq!(act.duration, 900.0);
+            assert_eq!(act.last_advanced_time, 1.5);
+        }
     }
 }
