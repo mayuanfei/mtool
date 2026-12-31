@@ -43,6 +43,7 @@ interface CourseItem {
   url: string;
   sectionTitle: string;
   kind: CourseKind;
+  isFolder?: boolean;
   durationSeconds: number;
   progress: number;
   status: CourseStatus;
@@ -833,12 +834,14 @@ export function VideoTasks() {
                         const renderCourseRow = (item: CourseItem, isChild: boolean) => {
                           const kindKey = resolveCourseKind(item);
                           const isCollection = kindKey === 'collection';
+                          const isFolderLike = isCollection || Boolean(item.isFolder);
                           const children = item.children || [];
                           const isColExpanded = isCollection && (expandedCollections.has(item.id) || children.some((c) => c.status === 'opening' || c.status === 'playing' || c.status === 'verifying'));
                           const completedChildCount = children.filter((c) => c.status === 'completed').length;
                           const kind = KIND_META[kindKey] || KIND_META.video;
+                          const visualKind = isFolderLike ? KIND_META.collection : kind;
                           const status = STATUS_META[item.status] || STATUS_META.pending;
-                          const KindIcon = isCollection ? (isColExpanded ? FolderOpen : Folder) : kind.icon;
+                          const KindIcon = isFolderLike ? (isColExpanded ? FolderOpen : Folder) : kind.icon;
                           const isLoginError = (item.status === 'attention' || item.status === 'paused') && Boolean(item.lastError?.includes('登录'));
                           const isSkipped = item.status === 'attention' && Boolean(item.lastError?.includes('跳过'));
                           const statusLabel = isLoginError
@@ -851,7 +854,7 @@ export function VideoTasks() {
                             : isSkipped
                             ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
                             : status.classes;
-                          const canProbeSubCourses = !isChild && topic.provider === 'merchant' && !isCollection && kindKey === 'video' && !noSubCoursesIds.has(item.id);
+                          const canProbeSubCourses = !isChild && topic.provider === 'merchant' && !isCollection && (item.isFolder || kindKey === 'video') && !noSubCoursesIds.has(item.id);
                           const showLeadingToggle = isCollection || canProbeSubCourses;
                           const isExpandingThis = busyKey === 'expand-course-' + item.id;
                           const handleLeadingToggle = () => {
@@ -866,9 +869,9 @@ export function VideoTasks() {
                               <div className={cx(
                                 'py-3.5 border-b last:border-b-0 th-border flex items-center gap-4',
                                 isChild ? 'px-6 ml-14 bg-black/[0.06]' : 'px-6 ml-7',
-                                isCollection && 'cursor-pointer th-hover-surface',
+                                isFolderLike && 'cursor-pointer th-hover-surface',
                               )}
-                              onClick={isCollection ? () => toggleCollection(item.id) : undefined}
+                              onClick={isFolderLike ? () => handleLeadingToggle() : undefined}
                               >
                                 {!isChild && (
                                   showLeadingToggle ? (
@@ -889,7 +892,7 @@ export function VideoTasks() {
                                     <span className="w-6 -ml-2 shrink-0" aria-hidden="true" />
                                   )
                                 )}
-                                <div className={cx('w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border', kind.classes)} title={kind.label}>
+                                <div className={cx('w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border', visualKind.classes)} title={visualKind.label}>
                                   <KindIcon className="w-4 h-4" />
                                 </div>
                                 <div className="min-w-0 flex-1">
@@ -899,8 +902,8 @@ export function VideoTasks() {
                                       {(item.status === 'opening' || item.status === 'playing') && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
                                       {statusLabel}
                                     </span>
-                                    <span className={cx('text-[10px] px-1.5 py-0.5 rounded border font-medium', kind.badgeClasses)}>
-                                      {isCollection ? `课程目录 · ${completedChildCount}/${children.length}` : kind.label}
+                                    <span className={cx('text-[10px] px-1.5 py-0.5 rounded border font-medium', visualKind.badgeClasses)}>
+                                      {isCollection ? `课程目录 · ${completedChildCount}/${children.length}` : visualKind.label}
                                     </span>
                                   </div>
                                   <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] th-text-muted">
