@@ -4578,26 +4578,204 @@ fn decode_capture_buffer(buffer: &CaptureBuffer) -> Result<PageTopicCapture, Str
         })
 }
 
-fn merchant_subcourses_script(request_id: &str) -> String {
+fn merchant_subcourses_script(request_id: &str, parent_title: &str, topic_url: &str) -> String {
     let req_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"manual\"".to_string());
+    let title_json = serde_json::to_string(parent_title).unwrap_or_else(|_| "\"\"".to_string());
+    let topic_json = serde_json::to_string(topic_url).unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        r#"(() => {{
+        r##"(() => {{
           const reqId = {req_json};
-          if (window.__MTOOL_LEARNING_BRIDGE__ && typeof window.__MTOOL_LEARNING_BRIDGE__.captureSubCourses === "function") {{
-            window.__MTOOL_LEARNING_BRIDGE__.captureSubCourses(reqId);
-            return;
-          }}
-          const emitEmpty = () => {{
+          const parentTitle = {title_json};
+          const topicUrl = {topic_json};
+
+          const emit = (payload) => {{
             try {{
-              const bytes = new TextEncoder().encode(JSON.stringify({{ url: String(window.location.href || ""), courses: [] }}));
+              const bytes = new TextEncoder().encode(JSON.stringify(payload));
               let binary = "";
               bytes.forEach((b) => {{ binary += String.fromCharCode(b); }});
               const encoded = btoa(binary);
-              document.title = "MTOOL_SUBCOURSES|" + reqId + "|0|1|" + encoded.length + "|" + encoded;
+              const chunkSize = 800;
+              const chunks = encoded.match(new RegExp(".{{1," + chunkSize + "}}", "g")) || [""];
+              chunks.forEach((chunk, index) => {{
+                window.setTimeout(() => {{
+                  document.title = "MTOOL_SUBCOURSES|" + reqId + "|" + index + "|" + chunks.length + "|" + encoded.length + "|" + chunk;
+                }}, index * 60);
+              }});
             }} catch (_) {{}}
           }};
-          emitEmpty();
-        }})();"#
+
+          const normUrl = (u) => String(u || "").trim().replace(/\/+$/, "").replace(/#+$/, "").replace(/\/+$/, "");
+          const curUrl = String(window.location.href || "");
+          // 若仍停留在外层专题详情页（尚未跳转到具体课程详情页），返回空列表等待下一轮轮询
+          if (topicUrl && normUrl(curUrl) === normUrl(topicUrl)) {{
+            emit({{ url: curUrl, courses: [] }});
+            return;
+          }}
+
+          const clean = (v) => String(v || "").replace(/\s+/g, " ").trim();
+          const normKey = (v) => clean(v).replace(/\s+/g, "").toLowerCase();
+          const isOverview = (t) => /(原创作者|贡献者|学习人数|完成任务数|超越员工数|获必修学分|起止时间|有效时间|开课时间)/.test(t);
+          const isNav = (el) => Boolean(el && el.closest && el.closest("nav, header, .prism-player, [class*='control-bar']"));
+
+          const findCatalog = () => {{
+            const rightWrappers = Array.from(document.querySelectorAll(".course-detail-right-wrapper, [class*='detail-right-wrapper'], [class*='detail-right']")).filter((el) => {{
+              if (isNav(el)) return false;
+              const t = clean(el.innerText || el.textContent);
+              return t.length >= 10 && !isOverview(t);
+            }});
+            if (rightWrappers.length > 0) {{
+              rightWrappers.sort((a, b) => ((a.innerText || a.textContent || "").length) - ((b.innerText || b.textContent || "").length));
+              return rightWrappers[0];
+            }}
+            const headerPanels = Array.from(document.querySelectorAll("div, section, aside, ul")).filter((el) => {{
+              if (isNav(el)) return false;
+              const t = clean(el.innerText || el.textContent);
+              if (t.length < 20 || t.length > 25000 || isOverview(t)) return false;
+              return /(章节\s*[（(]?\d+[）)]?|课程目录|章节列表)/.test(t);
+            }});
+            if (headerPanels.length > 0) {{
+              headerPanels.sort((a, b) => ((a.innerText || a.textContent || "").length) - ((b.innerText || b.textContent || "").length));
+              return headerPanels[0];
+            }}
+            const containers = Array.from(document.querySelectorAll("div, section, aside, ul")).filter((el) => {{
+              if (isNav(el)) return false;
+              return el.querySelectorAll(".course-content-item, [class*='content-item']").length >= 2;
+            }});
+            if (containers.length > 0) {{
+              containers.sort((a, b) => ((a.innerText || a.textContent || "").length) - ((b.innerText || b.textContent || "").length));
+              return containers[0];
+            }}
+            return null;
+          }};
+
+          const panel = findCatalog();
+          if (!panel) {{
+            emit({{ url: curUrl, courses: [] }});
+            return;
+          }}
+
+          const isStageHeader = (el) => Boolean(el.matches && el.matches(".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header'], [class*='chapter-header']")) ||
+            Boolean(el.closest && el.closest(".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header']"));
+          const countSubNums = (t) => (String(t || "").match(/(?:^|\s)\d{{1,2}}\s*[.、-]\s*[^\d\s]/g) || []).length;
+
+          let candidates = Array.from(panel.querySelectorAll(".course-content-item, [class*='content-item'], li")).filter((el) => {{
+            if (isStageHeader(el)) return false;
+            const t = clean(el.innerText || el.textContent);
+            return t.length >= 2 && t.length <= 260 && !/^章节\s*[（(]?\d+[）)]?/.test(t);
+          }});
+          if (candidates.length < 2) {{
+            candidates = Array.from(panel.querySelectorAll("div, a, [class*='item'], [class*='lesson'], [class*='chapter'], [class*='section'], [class*='node']")).filter((el) => {{
+              if (isStageHeader(el)) return false;
+              const t = clean(el.innerText || el.textContent);
+              if (t.length < 4 || t.length > 260) return false;
+              if (/^(章节\s*[（(]?\d+[）)]?|目录|时长\s*[:：]|\d+\s*分钟$)/.test(t)) return false;
+              if (/^(视频|课件|文档|进度\s*[:：]?\s*\d+(?:\.\d+)?%|已完成|未完成|未学习|学习中|上次学习)$/i.test(t)) return false;
+              const hasNum = /^\d{{1,2}}\s*[.、-]/.test(t) || /^第\d+[讲节课步]/.test(t) || (/^\d{{1,2}}\s+[^\s]/.test(t) && t.length < 100);
+              return hasNum && countSubNums(t) <= 1;
+            }});
+          }}
+
+          const filtered = candidates.filter((el) => {{
+            const t = clean(el.innerText || el.textContent);
+            if (countSubNums(t) > 1) return false;
+            const progCount = (t.match(/进度\s*[:：]?\s*\d+(?:\.\d+)?%/g) || []).length;
+            return progCount <= 1;
+          }});
+          const hasMeta = (t) => /(视频|课件|文档|ppt|pptx|考试|问卷|进度|%|分钟|已完成|未学习|学习中|上次学习)/i.test(t);
+          const dedupEls = filtered.filter((el) => {{
+            if (filtered.some((o) => o !== el && el.contains(o))) {{
+              return hasMeta(clean(el.innerText || el.textContent)) && !filtered.some((o) => o !== el && el.contains(o) && hasMeta(clean(o.innerText || o.textContent)));
+            }}
+            const parent = filtered.find((o) => o !== el && o.contains(el));
+            if (parent && hasMeta(clean(parent.innerText || parent.textContent)) && !hasMeta(clean(el.innerText || el.textContent))) return false;
+            return true;
+          }});
+
+          const cleanTitle = (raw) => clean(raw)
+            .replace(/(?:学习)?进度\s*[:：]?\s*\d+(?:\.\d+)?%/gi, "")
+            .replace(/(?:学习时长|时长)\s*[:：]?\s*\d+\s*分钟/gi, "")
+            .replace(/\b\d{{1,2}}:\d{{2}}(?::\d{{2}})?\b/g, "")
+            .replace(/(?:\s+(?:视频|课件|文档|资料|手册|ppt课件|ppt|pptx|考试|测验|测试|问卷|未完成|已完成|已学完|已学习|未学习|学习中|已考试|未考试|待考试|去考试|合格|不合格|已通过|未通过|上次学习|正在学习|需本人处理|去学习|立即学习|开始学习|待播放|播放中|试看))+$/gi, "")
+            .trim();
+
+          const titleFrom = (el) => {{
+            const titleEl = el.querySelector && el.querySelector("h1, h2, h3, h4, h5, [class*='title'], [class*='name']");
+            if (titleEl && !/(tag|badge|status|btn|icon)/i.test(String(titleEl.className || ""))) {{
+              const c = cleanTitle(titleEl.innerText || titleEl.textContent);
+              if (c && c.length >= 2) return c;
+            }}
+            const firstDiv = el.querySelector && el.querySelector(":scope > div");
+            if (firstDiv) {{
+              const ft = cleanTitle(firstDiv.innerText || firstDiv.textContent);
+              if (ft && ft.length >= 2 && !/^(视频|课件|文档|进度|已完成|未完成)/i.test(ft)) return ft;
+            }}
+            const lines = String(el.innerText || el.textContent || "").split(/\n+/).map(clean).filter(Boolean);
+            const valid = lines.find((line) => line.length >= 2 && !/^(视频|视频课|课件|文档|资料|手册|ppt|pptx|考试|测验|问卷|已完成|未完成|未学习|已学习|学习中|上次学习|正在学习|播放中|待播放|试看|必修|选修|\d+分钟)$/i.test(line) && !/^(?:学习)?进度\s*[:：]?\s*\d+(?:\.\d+)?%$/i.test(line) && !/^(?:学习时长|时长)\s*[:：]/.test(line));
+            return cleanTitle(valid || lines[0] || "");
+          }};
+
+          const detectKind = (el, title, text) => {{
+            const combined = title + " " + text;
+            const badges = Array.from(el.querySelectorAll("[class*='tag'], [class*='badge'], [class*='label'], [class*='type'], span, em, i")).map((b) => clean(b.innerText || b.textContent).replace(/\s+/g, "")).filter((t) => t.length >= 2 && t.length <= 10);
+            const has = (re) => badges.some((t) => re.test(t));
+            if (has(/^(线下课|面授|面授课|现场培训|线下培训)$/) || /(线下课|面授|面授课)/.test(combined)) return "offline";
+            if (has(/^(问卷|调查问卷|调研问卷|评价表|满意度评价)$/) || /(问卷|评价表|满意度评价)$/.test(title)) return "survey";
+            if (has(/^(文档|资料|阅读材料|参考资料|手册|pdf|word|docx)$/i)) return "material";
+            if (has(/^(课件|ppt课件|幻灯片|ppt|pptx)$/i)) return "slides";
+            const isTechTest = /(软件测试|压力测试|接口测试|性能测试|自动化测试|测试用例|测试开发|单元测试|测试方法|测试体系|测试流程|测试实战|测试理论)/.test(title);
+            if (has(/^(考试|测验|试卷)$/) || /(期末考试|结业考试|随堂测验|模拟考试|在线考试|阶段测验|课后测验|综合测试|结业测试|试卷)/.test(title) || (!isTechTest && /(?:^|\s)(考试|测验|试卷)(?:\s|$)/.test(combined))) return "exam";
+            return "video";
+          }};
+
+          const isCompleted = (el, text) => {{
+            const pm = text.match(/(?:学习)?进度\s*[:：]?\s*(\d+(?:\.\d+)?)%/i);
+            if (pm) return Number(pm[1]) >= 100;
+            if (/(学习中|播放中|未学习|未开始|待学习)/.test(text) && !/(已完成|已学完|已学习|已考合格|已通过|100%)/.test(text)) return false;
+            if (/(已完成|已学完|已学习|已考合格|考试合格|已通过|已考试|[✓✔☑✅])/.test(text)) return true;
+            const nodes = [el, ...Array.from(el.querySelectorAll("i, span, em, svg, [class*='icon'], [class*='status'], [class*='check'], [class*='finish'], [class*='success']"))];
+            return nodes.some((n) => {{
+              const cls = String((n.className && typeof n.className === "string" ? n.className : (n.getAttribute && n.getAttribute("class"))) || "").toLowerCase();
+              if (/(orange|warn|pending|unfinished|unfinish|playing)/i.test(cls)) return false;
+              return /(^|[\s_-])(check|checked|checkmark|success|finish|finished|completed|complete)([\s_-]|$)/i.test(cls);
+            }});
+          }};
+
+          const seen = new Set();
+          const courses = [];
+          dedupEls.forEach((el, idx) => {{
+            const text = clean(el.innerText || el.textContent);
+            const title = titleFrom(el);
+            if (!title || title.length < 2 || /^(章节\s*[（(]?\d+[）)]?|时长\s*[:：]|\d+\s*分钟$)/.test(title)) return;
+            let key = normKey(title);
+            if (seen.has(key)) key = key + "#" + idx;
+            seen.add(key);
+            const pm = text.match(/(?:学习)?进度\s*[:：]?\s*(\d+(?:\.\d+)?)%/i);
+            const dm = text.match(/学习时长\s*[:：]?\s*(\d+)\s*分钟/) || text.match(/(\d+)\s*分钟/);
+            const completed = isCompleted(el, text);
+            const progress = completed ? 100 : (pm ? Number(pm[1]) || 0 : 0);
+            const anchor = el.matches && el.matches("a[href]") ? el : el.querySelector("a[href]");
+            let url = "";
+            if (anchor) {{
+              const href = clean(anchor.getAttribute("href"));
+              if (href && !/^javascript:/i.test(href)) {{
+                try {{ url = new URL(href, curUrl).href; }} catch (_) {{}}
+              }}
+            }}
+            courses.push({{
+              externalId: key,
+              title,
+              url,
+              locator: "",
+              sectionTitle: parentTitle,
+              kind: detectKind(el, title, text),
+              durationSeconds: dm ? (Number(dm[1]) || 0) * 60 : 0,
+              progress,
+              completed,
+            }});
+          }});
+
+          emit({{ url: curUrl, courses }});
+        }})();"##
     )
 }
 
@@ -7198,24 +7376,48 @@ pub async fn expand_video_course(
             let _ = persist_settings(state.db_path.as_ref(), &settings);
         }
     }
-    open_course(&app, state.inner(), &course, false).await?;
-    let window = ensure_browser_window(&app, state.inner(), course.provider, true).await?;
-    let request_id = format!("manual_{}_{}", now(), CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed));
+    // 后台静默探查子课程，绝不强制弹出浏览器窗口打扰用户
+    let window = ensure_window(&app, state.inner(), course.provider, false).await?;
+    let t_url = topic_url(state.db_path.as_ref(), &course.topic_id)?;
+    let token = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
     {
-        let mut exchange = state.captures.lock().unwrap_or_else(|error| error.into_inner());
-        exchange.sub_active_requests.insert(request_id.clone());
+        let mut runtime = state.runtime.lock().unwrap_or_else(|error| error.into_inner());
+        runtime.browser_tokens.insert(course.provider.key().to_string(), token);
     }
-    // 给单页应用渲染右侧章节目录留出短暂轮询窗口（最多约 12 秒）
+    if has_distinct_course_url(&course.url, &t_url) {
+        let cur = window.url().ok();
+        let already = cur.as_ref().is_some_and(|c| is_same_page_url(c.as_str(), &course.url));
+        if !already {
+            let parsed = course.url.parse::<tauri::Url>().map_err(|error| format!("课程网址无效: {error}"))?;
+            if !provider_accepts_url(course.provider, &parsed) {
+                return Err("课程链接跳转到了非教学平台域名，已阻止打开".to_string());
+            }
+            window.navigate(parsed).map_err(|error| error.to_string())?;
+        }
+    } else {
+        let cur = window.url().ok();
+        let already_at_topic = cur.as_ref().is_some_and(|c| is_same_page_url(c.as_str(), &t_url));
+        if !already_at_topic {
+            let topic_target = t_url.parse::<tauri::Url>().map_err(|error| error.to_string())?;
+            window.navigate(topic_target).map_err(|error| error.to_string())?;
+        }
+        let click_script = course_click_script(&course.title, &course.section_title, &course.locator, course.provider);
+        let delays = topic_click_delays(already_at_topic);
+        spawn_topic_card_clicker(window.clone(), state.inner().clone(), course.provider, course.id.clone(), click_script, t_url.clone(), delays, token, false);
+    }
+
+    let request_id = format!("manual_{}_{}", now(), CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed));
+    // 轮询执行自包含子课程抓取脚本（兼容新建与复用窗口），抓到 >= 2 个立即落库返回
     let mut final_capture: Option<PageSubCoursesCapture> = None;
-    for delay_ms in [700u64, 1000, 1400, 1800, 2200, 2500, 2500] {
+    for delay_ms in [600u64, 900, 1200, 1500, 1800, 2200, 2500, 2500] {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         let round_req = format!("{request_id}_{}", CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed));
         {
             let mut exchange = state.captures.lock().unwrap_or_else(|error| error.into_inner());
             exchange.sub_active_requests.insert(round_req.clone());
         }
-        let _ = window.eval(merchant_subcourses_script(&round_req));
-        let deadline = Instant::now() + Duration::from_millis(1600);
+        let _ = window.eval(merchant_subcourses_script(&round_req, &course.title, &t_url));
+        let deadline = Instant::now() + Duration::from_millis(1800);
         let mut round_res = None;
         while Instant::now() < deadline {
             if let Some(res) = state
@@ -7240,17 +7442,13 @@ pub async fn expand_video_course(
                 final_capture = Some(cap);
                 break;
             }
-            if final_capture.is_none() {
+            if !cap.courses.is_empty() && final_capture.is_none() {
                 final_capture = Some(cap);
             }
         }
     }
-    {
-        let mut exchange = state.captures.lock().unwrap_or_else(|error| error.into_inner());
-        exchange.sub_active_requests.remove(&request_id);
-        exchange.sub_buffers.remove(&request_id);
-        exchange.sub_completed.remove(&request_id);
-    }
+    // 结束手动探查，取消残留的跳转点击 token
+    cancel_browser_navigation(state.inner(), course.provider);
     if let Some(cap) = final_capture {
         if cap.courses.len() >= 2 {
             let count = expand_course_children(state.db_path.as_ref(), &course.id, &cap.url, cap.courses)?;

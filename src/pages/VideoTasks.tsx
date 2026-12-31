@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   AlertTriangle, BookOpen, CheckCircle2, ChevronRight,
-  ClipboardCheck, Clock3, ExternalLink, FileText, Folder, FolderOpen, FolderTree, Gauge, GraduationCap,
+  ClipboardCheck, Clock3, ExternalLink, FileText, Folder, FolderOpen, Gauge, GraduationCap,
   Loader2, Pause, Play, Presentation, RefreshCw, ShieldCheck, SkipForward, Trash2,
   Undo2, Video, Volume2, VolumeX,
 } from 'lucide-react';
@@ -200,6 +200,7 @@ export function VideoTasks() {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedTopics, setExpandedTopics] = useState<Set<string>>(new Set());
   const [expandedCollections, setExpandedCollections] = useState<Set<string>>(new Set());
+  const [noSubCoursesIds, setNoSubCoursesIds] = useState<Set<string>>(new Set());
   const [deleteConfirmTopic, setDeleteConfirmTopic] = useState<TopicItem | null>(null);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
   const tickRunning = useRef(false);
@@ -337,10 +338,16 @@ export function VideoTasks() {
     async () => {
       const result = await invoke<ExpandCourseResult>('expand_video_course', { courseId: course.id });
       if (result.expanded) {
+        setNoSubCoursesIds((prev) => {
+          const next = new Set(prev);
+          next.delete(course.id);
+          return next;
+        });
         setExpandedCollections((prev) => new Set(prev).add(course.id));
         showMessage(`已展开《${course.title}》下的 ${result.childCount} 个子课程。`);
       } else {
-        showMessage(`《${course.title}》未发现多个子课程，保持单行显示。`);
+        setNoSubCoursesIds((prev) => new Set(prev).add(course.id));
+        showMessage(`《${course.title}》下未发现多个子课程，保持单行显示。`);
       }
     },
   );
@@ -844,6 +851,16 @@ export function VideoTasks() {
                             : isSkipped
                             ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
                             : status.classes;
+                          const canProbeSubCourses = !isChild && topic.provider === 'merchant' && !isCollection && kindKey === 'video' && !noSubCoursesIds.has(item.id);
+                          const showLeadingToggle = isCollection || canProbeSubCourses;
+                          const isExpandingThis = busyKey === 'expand-course-' + item.id;
+                          const handleLeadingToggle = () => {
+                            if (isCollection) {
+                              toggleCollection(item.id);
+                            } else if (canProbeSubCourses && busyKey === null) {
+                              void expandCourse(item);
+                            }
+                          };
                           return (
                             <div key={item.id}>
                               <div className={cx(
@@ -853,14 +870,24 @@ export function VideoTasks() {
                               )}
                               onClick={isCollection ? () => toggleCollection(item.id) : undefined}
                               >
-                                {isCollection && (
-                                  <button
-                                    onClick={(e) => { e.stopPropagation(); toggleCollection(item.id); }}
-                                    className="p-0.5 -ml-2 rounded th-text-muted hover:text-cyan-400 shrink-0"
-                                    aria-label={isColExpanded ? '收起子课程' : '展开子课程'}
-                                  >
-                                    <ChevronRight className={cx('w-4 h-4 transition-transform duration-200', isColExpanded && 'rotate-90 text-cyan-400')} />
-                                  </button>
+                                {!isChild && (
+                                  showLeadingToggle ? (
+                                    <button
+                                      onClick={(e) => { e.stopPropagation(); handleLeadingToggle(); }}
+                                      disabled={!isCollection && busyKey !== null}
+                                      className="p-1 -ml-2 rounded-md th-text-muted hover:text-cyan-400 th-hover-surface shrink-0 disabled:opacity-40"
+                                      title={isCollection ? (isColExpanded ? '收起子课程' : '展开子课程') : '点击探查并展开该课程下的子课程'}
+                                      aria-label={isCollection ? (isColExpanded ? '收起子课程' : '展开子课程') : '展开子课程'}
+                                    >
+                                      {isExpandingThis ? (
+                                        <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                                      ) : (
+                                        <ChevronRight className={cx('w-4 h-4 transition-transform duration-200', isColExpanded && 'rotate-90 text-cyan-400')} />
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <span className="w-6 -ml-2 shrink-0" aria-hidden="true" />
+                                  )
                                 )}
                                 <div className={cx('w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border', kind.classes)} title={kind.label}>
                                   <KindIcon className="w-4 h-4" />
@@ -905,20 +932,17 @@ export function VideoTasks() {
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
-                                  {/* 顶层 YS学堂 视频课/目录支持手动探查或刷新子课程列表 */}
-                                  {!isChild && topic.provider === 'merchant' && (isCollection || kindKey === 'video') && (
+                                  {/* 已展开的课程目录支持轻量刷新子课进度 */}
+                                  {!isChild && topic.provider === 'merchant' && isCollection && (
                                     <button
                                       onClick={() => void expandCourse(item)}
                                       disabled={busyKey !== null}
-                                      className="px-2.5 py-1.5 rounded-md border border-cyan-500/30 bg-cyan-500/10 text-cyan-600 dark:text-cyan-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-cyan-500/20 disabled:opacity-50"
-                                      title={isCollection ? '重新拉取并刷新子课程进度' : '探查并展开该课程下的子课程'}
+                                      className="p-1.5 rounded-md th-text-muted hover:text-cyan-400 th-hover-surface disabled:opacity-50"
+                                      title="重新拉取并刷新子课程进度"
                                     >
                                       {busyKey === 'expand-course-' + item.id
-                                        ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                        : isCollection
-                                        ? <RefreshCw className="w-3.5 h-3.5" />
-                                        : <FolderTree className="w-3.5 h-3.5" />}
-                                      {isCollection ? '刷新子课' : '展开子课'}
+                                        ? <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+                                        : <RefreshCw className="w-3.5 h-3.5" />}
                                     </button>
                                   )}
                                   {/* 视频课程仅在当前播放中展示打开按钮，避免同时打开多个视频引发平台冲突报错；非视频类资源（目录/考试/课件/问卷等）或需登录时展示相应打开按钮 */}
