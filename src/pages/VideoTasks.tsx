@@ -2,13 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   AlertTriangle, BookOpen, CheckCircle2, ChevronRight,
-  ClipboardCheck, Clock3, ExternalLink, FileText, Gauge, GraduationCap,
+  ClipboardCheck, Clock3, ExternalLink, FileText, Folder, FolderOpen, FolderTree, Gauge, GraduationCap,
   Loader2, Pause, Play, Presentation, RefreshCw, ShieldCheck, SkipForward, Trash2,
   Undo2, Video, Volume2, VolumeX,
 } from 'lucide-react';
 
 type Provider = 'ulearn' | 'merchant';
-type CourseKind = 'video' | 'exam' | 'slides' | 'material' | 'survey' | 'offline';
+type CourseKind = 'video' | 'exam' | 'slides' | 'material' | 'survey' | 'offline' | 'collection';
 type CourseStatus = 'completed' | 'pending' | 'opening' | 'playing' | 'verifying' | 'manual' | 'attention' | 'paused' | 'skipped';
 
 interface VideoTaskSettings {
@@ -38,6 +38,7 @@ interface QueuePreview {
 
 interface CourseItem {
   id: string;
+  parentId?: string | null;
   title: string;
   url: string;
   sectionTitle: string;
@@ -46,6 +47,12 @@ interface CourseItem {
   progress: number;
   status: CourseStatus;
   lastError: string | null;
+  children?: CourseItem[];
+}
+
+interface ExpandCourseResult {
+  expanded: boolean;
+  childCount: number;
 }
 
 interface TopicItem {
@@ -144,10 +151,16 @@ const KIND_META: Record<CourseKind, { label: string; icon: typeof Video; classes
     classes: 'text-rose-400 bg-rose-500/10 border-rose-500/25',
     badgeClasses: 'text-rose-400 bg-rose-500/10 border-rose-500/25',
   },
+  collection: {
+    label: '课程目录',
+    icon: Folder,
+    classes: 'text-cyan-400 bg-cyan-500/10 border-cyan-500/25',
+    badgeClasses: 'text-cyan-400 bg-cyan-500/10 border-cyan-500/25',
+  },
 };
 
 function resolveCourseKind(course: { kind?: string; title?: string }): CourseKind {
-  if (course.kind === 'survey' || course.kind === 'offline' || course.kind === 'exam' || course.kind === 'slides' || course.kind === 'material' || course.kind === 'video') {
+  if (course.kind === 'collection' || course.kind === 'survey' || course.kind === 'offline' || course.kind === 'exam' || course.kind === 'slides' || course.kind === 'material' || course.kind === 'video') {
     return course.kind;
   }
   const title = (course.title || '').trim();
@@ -186,6 +199,7 @@ export function VideoTasks() {
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedTopics, setExpandedTopics] = useState<Set<string>>(new Set());
+  const [expandedCollections, setExpandedCollections] = useState<Set<string>>(new Set());
   const [deleteConfirmTopic, setDeleteConfirmTopic] = useState<TopicItem | null>(null);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
   const tickRunning = useRef(false);
@@ -309,11 +323,39 @@ export function VideoTasks() {
     });
   };
 
+  const toggleCollection = (courseId: string) => {
+    setExpandedCollections((current) => {
+      const next = new Set(current);
+      if (next.has(courseId)) next.delete(courseId);
+      else next.add(courseId);
+      return next;
+    });
+  };
+
+  const expandCourse = (course: CourseItem) => runAction(
+    'expand-course-' + course.id,
+    async () => {
+      const result = await invoke<ExpandCourseResult>('expand_video_course', { courseId: course.id });
+      if (result.expanded) {
+        setExpandedCollections((prev) => new Set(prev).add(course.id));
+        showMessage(`已展开《${course.title}》下的 ${result.childCount} 个子课程。`);
+      } else {
+        showMessage(`《${course.title}》未发现多个子课程，保持单行显示。`);
+      }
+    },
+  );
+
   const activeTasks = useMemo(() => {
     const list: Array<{ topicId: string; topicTitle: string; course: CourseItem }> = [];
     for (const topic of dashboard.topics) {
       for (const course of topic.courses) {
-        if (course.status === 'opening' || course.status === 'playing' || course.status === 'verifying') {
+        if (course.kind === 'collection' && course.children && course.children.length > 0) {
+          for (const child of course.children) {
+            if (child.status === 'opening' || child.status === 'playing' || child.status === 'verifying') {
+              list.push({ topicId: topic.id, topicTitle: topic.title, course: child });
+            }
+          }
+        } else if (course.status === 'opening' || course.status === 'playing' || course.status === 'verifying') {
           list.push({ topicId: topic.id, topicTitle: topic.title, course });
         }
       }
@@ -682,7 +724,17 @@ export function VideoTasks() {
               const providerName = topic.provider === 'ulearn' ? '银联乐学' : 'YS学堂';
               const denominator = topic.totalCount || topic.courses.length;
               const numerator = topic.completedCount || topic.courses.filter((course) => course.status === 'completed').length;
-              const activeCourse = topic.courses.find((course) => course.status === 'opening' || course.status === 'playing' || course.status === 'verifying');
+              const activeCourse = (() => {
+                for (const c of topic.courses) {
+                  if (c.kind === 'collection' && c.children) {
+                    const activeChild = c.children.find((ch) => ch.status === 'opening' || ch.status === 'playing' || ch.status === 'verifying');
+                    if (activeChild) return activeChild;
+                  } else if (c.status === 'opening' || c.status === 'playing' || c.status === 'verifying') {
+                    return c;
+                  }
+                }
+                return undefined;
+              })();
               return (
                 <div
                   key={topic.id}
@@ -771,197 +823,244 @@ export function VideoTasks() {
                   {expanded && (
                     <div className="border-t th-border bg-black/5">
                       {topic.courses.map((course) => {
-                        const kindKey = resolveCourseKind(course);
-                        const kind = KIND_META[kindKey] || KIND_META.video;
-                        const status = STATUS_META[course.status] || STATUS_META.pending;
-                        const KindIcon = kind.icon;
-                        const isLoginError = (course.status === 'attention' || course.status === 'paused') && Boolean(course.lastError?.includes('登录'));
-                        const isSkipped = course.status === 'attention' && Boolean(course.lastError?.includes('跳过'));
-                        const statusLabel = isLoginError
-                          ? '需要登录'
-                          : isSkipped
-                          ? '已自动跳过'
-                          : (course.status === 'playing' ? '正在播放 ' + Math.round(course.progress) + '%' : status.label);
-                        const statusClasses = isLoginError
-                          ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
-                          : isSkipped
-                          ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
-                          : status.classes;
-                        return (
-                          <div key={course.id} className="px-6 py-3.5 ml-7 border-b last:border-b-0 th-border flex items-center gap-4">
-                            <div className={cx('w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border', kind.classes)} title={kind.label}>
-                              <KindIcon className="w-4 h-4" />
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="text-sm font-medium th-text-2 truncate">{course.title}</span>
-                                <span className={cx('text-[10px] px-1.5 py-0.5 rounded border flex items-center gap-1', statusClasses)}>
-                                  {(course.status === 'opening' || course.status === 'playing') && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
-                                  {statusLabel}
-                                </span>
-                                <span className={cx('text-[10px] px-1.5 py-0.5 rounded border font-medium', kind.badgeClasses)}>
-                                  {kind.label}
-                                </span>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] th-text-muted">
-                                {course.sectionTitle && <span>{course.sectionTitle}</span>}
-                                <span className="flex items-center gap-1">
-                                  <Clock3 className="w-3 h-3" />
-                                  {formatDuration(course.durationSeconds)}
-                                </span>
-                                {course.status === 'playing' ? (
-                                  <div className="flex items-center gap-2">
-                                    <div className="w-20 h-1.5 rounded-full th-bg-surface overflow-hidden">
-                                      <div
-                                        className="h-full bg-indigo-500 rounded-full transition-all duration-300"
-                                        style={{ width: String(Math.max(4, course.progress)) + '%' }}
-                                      />
-                                    </div>
-                                    <span className="text-indigo-400 font-medium">{Math.round(course.progress)}%</span>
+                        const renderCourseRow = (item: CourseItem, isChild: boolean) => {
+                          const kindKey = resolveCourseKind(item);
+                          const isCollection = kindKey === 'collection';
+                          const children = item.children || [];
+                          const isColExpanded = isCollection && (expandedCollections.has(item.id) || children.some((c) => c.status === 'opening' || c.status === 'playing' || c.status === 'verifying'));
+                          const completedChildCount = children.filter((c) => c.status === 'completed').length;
+                          const kind = KIND_META[kindKey] || KIND_META.video;
+                          const status = STATUS_META[item.status] || STATUS_META.pending;
+                          const KindIcon = isCollection ? (isColExpanded ? FolderOpen : Folder) : kind.icon;
+                          const isLoginError = (item.status === 'attention' || item.status === 'paused') && Boolean(item.lastError?.includes('登录'));
+                          const isSkipped = item.status === 'attention' && Boolean(item.lastError?.includes('跳过'));
+                          const statusLabel = isLoginError
+                            ? '需要登录'
+                            : isSkipped
+                            ? '已自动跳过'
+                            : (item.status === 'playing' ? '正在播放 ' + Math.round(item.progress) + '%' : status.label);
+                          const statusClasses = isLoginError
+                            ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
+                            : isSkipped
+                            ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
+                            : status.classes;
+                          return (
+                            <div key={item.id}>
+                              <div className={cx(
+                                'py-3.5 border-b last:border-b-0 th-border flex items-center gap-4',
+                                isChild ? 'px-6 ml-14 bg-black/[0.06]' : 'px-6 ml-7',
+                                isCollection && 'cursor-pointer th-hover-surface',
+                              )}
+                              onClick={isCollection ? () => toggleCollection(item.id) : undefined}
+                              >
+                                {isCollection && (
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); toggleCollection(item.id); }}
+                                    className="p-0.5 -ml-2 rounded th-text-muted hover:text-cyan-400 shrink-0"
+                                    aria-label={isColExpanded ? '收起子课程' : '展开子课程'}
+                                  >
+                                    <ChevronRight className={cx('w-4 h-4 transition-transform duration-200', isColExpanded && 'rotate-90 text-cyan-400')} />
+                                  </button>
+                                )}
+                                <div className={cx('w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border', kind.classes)} title={kind.label}>
+                                  <KindIcon className="w-4 h-4" />
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-medium th-text-2 truncate">{item.title}</span>
+                                    <span className={cx('text-[10px] px-1.5 py-0.5 rounded border flex items-center gap-1', statusClasses)}>
+                                      {(item.status === 'opening' || item.status === 'playing') && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                                      {statusLabel}
+                                    </span>
+                                    <span className={cx('text-[10px] px-1.5 py-0.5 rounded border font-medium', kind.badgeClasses)}>
+                                      {isCollection ? `课程目录 · ${completedChildCount}/${children.length}` : kind.label}
+                                    </span>
                                   </div>
-                                ) : (
-                                  <span>平台进度 {Math.round(course.progress)}%</span>
-                                )}
-                                {(course.status === 'attention' || course.status === 'skipped' || course.status === 'paused') && course.lastError && (
-                                   <span className={cx('flex items-center gap-1', (isLoginError || isSkipped) ? 'text-amber-400 font-medium' : 'text-rose-400')}>
-                                    <AlertTriangle className="w-3 h-3" />{course.lastError}
-                                  </span>
-                                )}
+                                  <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] th-text-muted">
+                                    {item.sectionTitle && !isChild && <span>{item.sectionTitle}</span>}
+                                    <span className="flex items-center gap-1">
+                                      <Clock3 className="w-3 h-3" />
+                                      {formatDuration(item.durationSeconds)}
+                                    </span>
+                                    {(item.status === 'playing' || isCollection) ? (
+                                      <div className="flex items-center gap-2">
+                                        <div className="w-20 h-1.5 rounded-full th-bg-surface overflow-hidden">
+                                          <div
+                                            className={cx('h-full rounded-full transition-all duration-300', isCollection ? 'bg-cyan-500' : 'bg-indigo-500')}
+                                            style={{ width: String(Math.max(item.progress > 0 ? 4 : 0, Math.min(100, item.progress))) + '%' }}
+                                          />
+                                        </div>
+                                        <span className={cx('font-medium tabular-nums', isCollection ? 'text-cyan-400' : 'text-indigo-400')}>
+                                          {Math.round(item.progress)}%
+                                        </span>
+                                      </div>
+                                    ) : (
+                                      <span>平台进度 {Math.round(item.progress)}%</span>
+                                    )}
+                                    {(item.status === 'attention' || item.status === 'skipped' || item.status === 'paused') && item.lastError && (
+                                      <span className={cx('flex items-center gap-1', (isLoginError || isSkipped) ? 'text-amber-400 font-medium' : 'text-rose-400')}>
+                                        <AlertTriangle className="w-3 h-3" />{item.lastError}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                  {/* 顶层 YS学堂 视频课/目录支持手动探查或刷新子课程列表 */}
+                                  {!isChild && topic.provider === 'merchant' && (isCollection || kindKey === 'video') && (
+                                    <button
+                                      onClick={() => void expandCourse(item)}
+                                      disabled={busyKey !== null}
+                                      className="px-2.5 py-1.5 rounded-md border border-cyan-500/30 bg-cyan-500/10 text-cyan-600 dark:text-cyan-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-cyan-500/20 disabled:opacity-50"
+                                      title={isCollection ? '重新拉取并刷新子课程进度' : '探查并展开该课程下的子课程'}
+                                    >
+                                      {busyKey === 'expand-course-' + item.id
+                                        ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        : isCollection
+                                        ? <RefreshCw className="w-3.5 h-3.5" />
+                                        : <FolderTree className="w-3.5 h-3.5" />}
+                                      {isCollection ? '刷新子课' : '展开子课'}
+                                    </button>
+                                  )}
+                                  {/* 视频课程仅在当前播放中展示打开按钮，避免同时打开多个视频引发平台冲突报错；非视频类资源（目录/考试/课件/问卷等）或需登录时展示相应打开按钮 */}
+                                  {(isLoginError || (kindKey === 'video' ? (item.status === 'opening' || item.status === 'playing') : true)) && (
+                                    <button
+                                      onClick={() => void runAction(
+                                        'open-course-' + item.id,
+                                        () => isLoginError
+                                          ? invoke('open_video_learning_site', { provider: topic.provider })
+                                          : invoke('open_video_course', { courseId: item.id }),
+                                      )}
+                                      className={cx(
+                                        'px-3 py-1.5 rounded-md border text-xs font-semibold flex items-center gap-1.5 th-hover-surface',
+                                        isLoginError
+                                          ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                                          : 'th-border-subtle th-bg-input-alt th-text-2'
+                                      )}
+                                      title={isLoginError ? '打开窗口完成扫码/账号登录' : '打开网页窗口查看内容'}
+                                    >
+                                      <ExternalLink className="w-3.5 h-3.5" />
+                                      {isLoginError ? '打开登录' : isCollection ? '打开目录' : kindKey === 'survey' ? '打开问卷' : kindKey === 'offline' ? '查看线下课' : kindKey === 'exam' ? '打开考试' : kindKey === 'slides' ? '打开课件' : kindKey === 'material' ? '打开资料' : '打开内容'}
+                                    </button>
+                                  )}
+                                  {!isCollection && (item.status === 'opening' || item.status === 'playing') && (
+                                    <>
+                                      <button
+                                        onClick={() => void runAction(
+                                          'pause-course-' + item.id,
+                                          () => invoke('pause_video_course', { courseId: item.id }),
+                                          '队列已暂停，再次开始时优先续播暂停的课程。',
+                                        )}
+                                        disabled={busyKey === 'pause-course-' + item.id}
+                                        className="px-3 py-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-amber-500/20 disabled:opacity-50"
+                                        title="暂停队列并保留当前进度"
+                                      >
+                                        {busyKey === 'pause-course-' + item.id
+                                          ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                          : <Pause className="w-3.5 h-3.5" />}
+                                        暂停
+                                      </button>
+                                      <button
+                                        onClick={() => void runAction(
+                                          'skip-course-' + item.id,
+                                          async () => {
+                                            await invoke('skip_video_course', { courseId: item.id });
+                                            await invoke('tick_video_queue');
+                                          },
+                                          '已跳过当前课程；如需重新学习，请点击重试。',
+                                        )}
+                                        disabled={busyKey === 'skip-course-' + item.id}
+                                        className="px-3 py-1.5 rounded-md border border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-500/20 disabled:opacity-50"
+                                        title="跳过当前视频，开始播放下一个"
+                                      >
+                                        {busyKey === 'skip-course-' + item.id
+                                          ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                          : <SkipForward className="w-3.5 h-3.5" />}
+                                        跳过
+                                      </button>
+                                    </>
+                                  )}
+                                  {!isCollection && item.status === 'paused' && !isLoginError && (kindKey === 'video' || kindKey === 'slides' || kindKey === 'material') && (
+                                    <button
+                                      onClick={() => void runAction(
+                                        'play-course-' + item.id,
+                                        async () => {
+                                          await invoke('play_video_course', { courseId: item.id });
+                                          await invoke('tick_video_queue');
+                                        },
+                                        `已开始播放《${item.title}》。`,
+                                      )}
+                                      disabled={busyKey !== null}
+                                      className="px-3 py-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-amber-500/20 disabled:opacity-50"
+                                      title="立即播放本节课程并启动队列"
+                                    >
+                                      {busyKey === 'play-course-' + item.id ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Play className="w-3.5 h-3.5 fill-current" />
+                                      )}
+                                      {kindKey === 'video' ? '继续播放' : '继续学习'}
+                                    </button>
+                                  )}
+                                  {!isCollection && (item.status === 'skipped' || item.status === 'attention') && (kindKey === 'video' || kindKey === 'slides' || kindKey === 'material') && (
+                                    <button
+                                      onClick={() => void runAction(
+                                        'retry-' + item.id,
+                                        () => invoke('retry_video_course', { courseId: item.id }),
+                                        '已按专题顺序重新加入队列；队列暂停时请点击开始队列。',
+                                      )}
+                                      className="px-3 py-1.5 rounded-md border border-indigo-500/25 bg-indigo-500/10 text-indigo-400 text-xs font-semibold hover:bg-indigo-500/20"
+                                      title="重新加入待播放队列"
+                                    >
+                                      重试
+                                    </button>
+                                  )}
+                                  {!isCollection && (item.status === 'opening' || item.status === 'playing') && <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />}
+                                  {item.status !== 'completed' && (
+                                    <button
+                                      onClick={() => void runAction(
+                                        'complete-course-' + item.id,
+                                        () => invoke('complete_video_course', { courseId: item.id }),
+                                        isCollection ? '已将该目录下的所有子课程标记为已完成。' : '已将该课程直接标记为已完成。',
+                                      )}
+                                      disabled={busyKey === 'complete-course-' + item.id}
+                                      className="p-1.5 rounded-md th-text-muted hover:text-emerald-400 th-hover-surface"
+                                      title={isCollection ? '将目录下所有子课程标为已完成' : '直接标记为已完成（适用于已过期计划或线下课）'}
+                                    >
+                                      {busyKey === 'complete-course-' + item.id ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <CheckCircle2 className="w-4 h-4" />
+                                      )}
+                                    </button>
+                                  )}
+                                  {item.status === 'completed' && (
+                                    <div className="flex items-center gap-1.5">
+                                      <button
+                                        onClick={() => void runAction(
+                                          'reset-course-' + item.id,
+                                          () => invoke('reset_video_course', { courseId: item.id }),
+                                          isCollection ? '已将该目录下所有子课程重置为待播放。' : '已将该课程重置为待播放。',
+                                        )}
+                                        disabled={busyKey === 'reset-course-' + item.id}
+                                        className="p-1.5 rounded-md th-text-muted hover:text-amber-400 th-hover-surface"
+                                        title={isCollection ? '重置目录下所有子课程为待播放' : '重新学习（重置为待播放）'}
+                                      >
+                                        <Undo2 className={cx('w-3.5 h-3.5', busyKey === 'reset-course-' + item.id && 'animate-spin')} />
+                                      </button>
+                                      <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+                                    </div>
+                                  )}
+                                </div>
                               </div>
-                            </div>
-                            <div className="flex items-center gap-2 shrink-0">
-                              {/* 视频课程仅在当前播放中展示打开按钮，避免同时打开多个视频引发平台冲突报错；非视频类资源（考试/课件/问卷等）或需登录时展示相应打开按钮 */}
-                              {(isLoginError || (kindKey === 'video' ? (course.status === 'opening' || course.status === 'playing') : true)) && (
-                                <button
-                                  onClick={() => void runAction(
-                                    'open-course-' + course.id,
-                                    () => isLoginError
-                                      ? invoke('open_video_learning_site', { provider: topic.provider })
-                                      : invoke('open_video_course', { courseId: course.id }),
-                                  )}
-                                  className={cx(
-                                    'px-3 py-1.5 rounded-md border text-xs font-semibold flex items-center gap-1.5 th-hover-surface',
-                                    isLoginError
-                                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
-                                      : 'th-border-subtle th-bg-input-alt th-text-2'
-                                  )}
-                                  title={isLoginError ? '打开窗口完成扫码/账号登录' : '打开网页窗口查看内容'}
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5" />
-                                  {isLoginError ? '打开登录' : kindKey === 'survey' ? '打开问卷' : kindKey === 'offline' ? '查看线下课' : kindKey === 'exam' ? '打开考试' : kindKey === 'slides' ? '打开课件' : kindKey === 'material' ? '打开资料' : '打开内容'}
-                                </button>
-                              )}
-                              {(course.status === 'opening' || course.status === 'playing') && (
-                                <>
-                                  <button
-                                    onClick={() => void runAction(
-                                      'pause-course-' + course.id,
-                                      () => invoke('pause_video_course', { courseId: course.id }),
-                                      '队列已暂停，再次开始时优先续播暂停的课程。',
-                                    )}
-                                    disabled={busyKey === 'pause-course-' + course.id}
-                                    className="px-3 py-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-amber-500/20 disabled:opacity-50"
-                                    title="暂停队列并保留当前进度"
-                                  >
-                                    {busyKey === 'pause-course-' + course.id
-                                      ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                      : <Pause className="w-3.5 h-3.5" />}
-                                    暂停
-                                  </button>
-                                  <button
-                                    onClick={() => void runAction(
-                                      'skip-course-' + course.id,
-                                      async () => {
-                                        await invoke('skip_video_course', { courseId: course.id });
-                                        await invoke('tick_video_queue');
-                                      },
-                                      '已跳过当前课程；如需重新学习，请点击重试。',
-                                    )}
-                                    disabled={busyKey === 'skip-course-' + course.id}
-                                    className="px-3 py-1.5 rounded-md border border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-500/20 disabled:opacity-50"
-                                    title="跳过当前视频，开始播放下一个"
-                                  >
-                                    {busyKey === 'skip-course-' + course.id
-                                      ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                      : <SkipForward className="w-3.5 h-3.5" />}
-                                    跳过
-                                  </button>
-                                </>
-                              )}
-                              {course.status === 'paused' && !isLoginError && (kindKey === 'video' || kindKey === 'slides' || kindKey === 'material') && (
-                                <button
-                                  onClick={() => void runAction(
-                                    'play-course-' + course.id,
-                                    async () => {
-                                      await invoke('play_video_course', { courseId: course.id });
-                                      await invoke('tick_video_queue');
-                                    },
-                                    `已开始播放《${course.title}》。`,
-                                  )}
-                                  disabled={busyKey !== null}
-                                  className="px-3 py-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-amber-500/20 disabled:opacity-50"
-                                  title="立即播放本节课程并启动队列"
-                                >
-                                  {busyKey === 'play-course-' + course.id ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <Play className="w-3.5 h-3.5 fill-current" />
-                                  )}
-                                  {kindKey === 'video' ? '继续播放' : '继续学习'}
-                                </button>
-                              )}
-                              {(course.status === 'skipped' || course.status === 'attention') && (kindKey === 'video' || kindKey === 'slides' || kindKey === 'material') && (
-                                <button
-                                  onClick={() => void runAction(
-                                    'retry-' + course.id,
-                                    () => invoke('retry_video_course', { courseId: course.id }),
-                                    '已按专题顺序重新加入队列；队列暂停时请点击开始队列。',
-                                  )}
-                                  className="px-3 py-1.5 rounded-md border border-indigo-500/25 bg-indigo-500/10 text-indigo-400 text-xs font-semibold hover:bg-indigo-500/20"
-                                  title="重新加入待播放队列"
-                                >
-                                  重试
-                                </button>
-                              )}
-                              {(course.status === 'opening' || course.status === 'playing') && <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />}
-                              {course.status !== 'completed' && (
-                                <button
-                                  onClick={() => void runAction(
-                                    'complete-course-' + course.id,
-                                    () => invoke('complete_video_course', { courseId: course.id }),
-                                    '已将该课程直接标记为已完成。',
-                                  )}
-                                  disabled={busyKey === 'complete-course-' + course.id}
-                                  className="p-1.5 rounded-md th-text-muted hover:text-emerald-400 th-hover-surface"
-                                  title="直接标记为已完成（适用于已过期计划或线下课）"
-                                >
-                                  {busyKey === 'complete-course-' + course.id ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <CheckCircle2 className="w-4 h-4" />
-                                  )}
-                                </button>
-                              )}
-                              {course.status === 'completed' && (
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    onClick={() => void runAction(
-                                      'reset-course-' + course.id,
-                                      () => invoke('reset_video_course', { courseId: course.id }),
-                                      '已将该课程重置为待播放。',
-                                    )}
-                                    disabled={busyKey === 'reset-course-' + course.id}
-                                    className="p-1.5 rounded-md th-text-muted hover:text-amber-400 th-hover-surface"
-                                    title="重新学习（重置为待播放）"
-                                  >
-                                    <Undo2 className={cx('w-3.5 h-3.5', busyKey === 'reset-course-' + course.id && 'animate-spin')} />
-                                  </button>
-                                  <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+                              {isCollection && isColExpanded && children.length > 0 && (
+                                <div className="border-b th-border">
+                                  {children.map((child) => renderCourseRow(child, true))}
                                 </div>
                               )}
                             </div>
-                          </div>
-                        );
+                          );
+                        };
+                        return renderCourseRow(course, false);
                       })}
                     </div>
                   )}

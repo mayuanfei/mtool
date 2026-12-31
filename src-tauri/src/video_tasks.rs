@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 const ULEARN_HOME: &str = "https://ulearn.cup.com.cn/home";
 const BRIDGE_CAPTURE_START_PREFIX: &str = "MTOOL_CAPTURE_START|";
 const BRIDGE_CAPTURE_PREFIX: &str = "MTOOL_CAPTURE|";
+const BRIDGE_SUBCOURSES_PREFIX: &str = "MTOOL_SUBCOURSES|";
 const BRIDGE_MEDIA_PREFIX: &str = "MTOOL_MEDIA|";
 const BRIDGE_DEVTOOLS_TOGGLE_PREFIX: &str = "MTOOL_DEVTOOLS_TOGGLE|";
 const CAPTURE_CHUNK_SIZE: usize = 800;
@@ -126,6 +127,13 @@ struct PageTopicCapture {
     courses: Vec<PageCourseCapture>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageSubCoursesCapture {
+    url: String,
+    courses: Vec<PageCourseCapture>,
+}
+
 #[derive(Default)]
 struct CaptureBuffer {
     total: usize,
@@ -139,6 +147,9 @@ struct CaptureExchange {
     started_requests: HashSet<String>,
     buffers: HashMap<String, CaptureBuffer>,
     completed: HashMap<String, Result<PageTopicCapture, String>>,
+    sub_active_requests: HashSet<String>,
+    sub_buffers: HashMap<String, CaptureBuffer>,
+    sub_completed: HashMap<String, Result<PageSubCoursesCapture, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +176,8 @@ struct RuntimeState {
     browser_tokens: HashMap<String, u64>,
     // 记录由程序为文档/PPT 课件自动显示的播放窗口，切回视频或停止时收回后台
     auto_shown_players: HashSet<String>,
+    // 自动检测到的多小节课程待展开队列：(parent_course_id, page_url, sub_courses)
+    pending_subcourse_expansions: Vec<(String, String, Vec<PageCourseCapture>)>,
 }
 
 #[derive(Clone)]
@@ -203,6 +216,7 @@ impl Default for VideoTaskState {
 struct CourseRecord {
     id: String,
     topic_id: String,
+    parent_id: Option<String>,
     provider: Provider,
     url: String,
     locator: String,
@@ -235,10 +249,11 @@ pub struct QueuePreview {
     pub paused: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CourseItem {
     id: String,
+    parent_id: Option<String>,
     title: String,
     url: String,
     section_title: String,
@@ -247,6 +262,14 @@ pub struct CourseItem {
     progress: f64,
     status: String,
     last_error: Option<String>,
+    children: Vec<CourseItem>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpandCourseResult {
+    expanded: bool,
+    child_count: usize,
 }
 
 #[derive(Serialize)]
@@ -384,6 +407,24 @@ fn init_db(path: &PathBuf) -> Result<(), String> {
          );",
     )
     .map_err(|error| format!("初始化视频任务数据库失败: {error}"))?;
+    // 幂等新增 parent_id 列以支持嵌套课程目录树（兼容既有数据库）
+    let has_parent_id: bool = conn
+        .prepare("PRAGMA table_info(video_courses)")
+        .and_then(|mut stmt| {
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(cols.iter().any(|name| name == "parent_id"))
+        })
+        .unwrap_or(false);
+    if !has_parent_id {
+        conn.execute("ALTER TABLE video_courses ADD COLUMN parent_id TEXT", [])
+            .map_err(|error| format!("升级视频任务数据库 parent_id 列失败: {error}"))?;
+    }
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_video_courses_parent ON video_courses(parent_id)",
+        [],
+    );
     conn.execute(
         "UPDATE video_courses
          SET status='paused',last_error=NULL
@@ -531,6 +572,8 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     subLessonInitialClickCount: 0,
     subLessonSwitchingUntil: 0,
     lastFinishedSrc: "",
+    subCoursesReportedTitle: "",
+    subCoursesReportedAt: 0,
   };
 
   try {
@@ -611,6 +654,35 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
   } catch (_) {}
 
   if (window.top === window) {
+    // 拦截 window.open 并返回兼容的 location 代理，防止封面页点击子小节走异步 window.open("") 回填 href 时被 Tauri 弹窗拦截静默失败
+    try {
+      const navigatePopupUrl = (u) => {
+        const next = String(u || "").replace(/\s+/g, " ").trim();
+        if (next && next !== "about:blank" && !/^javascript:/i.test(next)) {
+          try { window.location.assign(new URL(next, window.location.href).href); } catch (_) {}
+        }
+      };
+      window.open = (url) => {
+        navigatePopupUrl(url);
+        return {
+          location: {
+            assign: navigatePopupUrl,
+            replace: (u) => {
+              const next = String(u || "").replace(/\s+/g, " ").trim();
+              if (next && next !== "about:blank" && !/^javascript:/i.test(next)) {
+                try { window.location.replace(new URL(next, window.location.href).href); } catch (_) {}
+              }
+            },
+            set href(u) { navigatePopupUrl(u); },
+            get href() { return window.location.href; },
+          },
+          focus: () => {},
+          close: () => {},
+          document: window.document,
+        };
+      };
+    } catch (_) {}
+
     window.addEventListener("message", (event) => {
       if (event.data && event.data.__mtoolMedia) setTitleMessage(event.data.__mtoolMedia);
       if (event.data && event.data.__mtoolDevtools) triggerDevtools();
@@ -938,6 +1010,19 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
   const clickSubLessonElement = (el) => {
     if (!el) return;
     try { el.scrollIntoView({ block: "center", behavior: "instant" }); } catch (_) {}
+    const anchor = el.matches && el.matches("a[href]") ? el : (el.querySelector ? el.querySelector("a[href]") : null);
+    if (anchor) {
+      const href = String(anchor.getAttribute("href") || "").trim();
+      if (href && !/^javascript:/i.test(href)) {
+        anchor.removeAttribute("target");
+        try {
+          window.location.assign(new URL(href, window.location.href).href);
+          return;
+        } catch (_) {}
+      }
+    }
+    el.querySelectorAll?.("a[target]").forEach((a) => a.removeAttribute("target"));
+    if (el.matches?.("a[target]")) el.removeAttribute("target");
     const titleNode = el.querySelector && el.querySelector("h1, h2, h3, h4, h5, [class*='title'], [class*='name'], a");
     if (titleNode && titleNode !== el) {
       simulateFullClick(titleNode);
@@ -952,21 +1037,151 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     }
   };
 
-  const tryStartFirstSubLesson = () => {
-    // 课程详情封面页无原生 <video> 时，自动点击右侧首个未完成的可播小节进入播放器（不提前标已完成）
+  const setSubLessonDebug = (stage, extra) => {
+    try {
+      window.__MTOOL_SUBLESSON_DEBUG__ = Object.assign({
+        stage,
+        ts: Date.now(),
+        courseTitle: state.currentCourseTitle,
+        courseKind: state.currentCourseKind,
+        lastSubLessonKey: state.lastSubLessonKey,
+        completedSubLessons: state.completedSubLessons.slice(),
+        initialClicks: state.subLessonInitialClickCount,
+        switchCount: state.subLessonSwitchCount,
+      }, extra || {});
+    } catch (_) {}
+  };
+
+  const detectSubLessonKind = (el, title, text) => {
+    const combined = String(title || "") + " " + String(text || "");
+    const badgeEls = el && el.querySelectorAll ? Array.from(el.querySelectorAll("[class*='tag'], [class*='badge'], [class*='label'], [class*='type'], span, em, i")) : [];
+    const badgeTexts = badgeEls.map((b) => String(b.innerText || b.textContent || "").replace(/\s+/g, "").trim()).filter((t) => t.length >= 2 && t.length <= 10);
+    const hasBadge = (re) => badgeTexts.some((t) => re.test(t));
+    if (hasBadge(/^(线下课|面授|面授课|现场培训|线下培训)$/) || /(线下课|面授|面授课)/.test(combined)) return "offline";
+    if (hasBadge(/^(问卷|调查问卷|调研问卷|评价表|满意度评价)$/) || /(问卷|评价表|满意度评价)$/.test(String(title || ""))) return "survey";
+    if (hasBadge(/^(文档|资料|阅读材料|参考资料|手册|pdf|word|docx)$/i)) return "material";
+    if (hasBadge(/^(课件|ppt课件|幻灯片|ppt|pptx)$/i)) return "slides";
+    const isTechTest = /(软件测试|压力测试|接口测试|性能测试|自动化测试|测试用例|测试开发|单元测试|测试方法|测试体系|测试流程|测试实战|测试理论)/.test(String(title || ""));
+    if (hasBadge(/^(考试|测验|试卷)$/) || /(期末考试|结业考试|随堂测验|模拟考试|在线考试|阶段测验|课后测验|综合测试|结业测试|试卷)/.test(String(title || "")) || (!isTechTest && /(?:^|\s)(考试|测验|试卷)(?:\s|$)/.test(combined))) return "exam";
+    return "video";
+  };
+
+  const buildSubCoursePayload = (items) => {
+    const list = Array.isArray(items) ? items : extractSubLessonItems();
+    const courses = list.map((it) => {
+      const text = String(it.text || "");
+      const progMatch = text.match(/(?:学习)?进度\s*[:：]?\s*(\d+(?:\.\d+)?)%/i);
+      const durMatch = text.match(/学习时长\s*[:：]?\s*(\d+)\s*分钟/) || text.match(/(\d+)\s*分钟/);
+      const durationSeconds = durMatch ? (Number(durMatch[1]) || 0) * 60 : 0;
+      const completed = Boolean(it.completed);
+      const progress = completed ? 100 : (progMatch ? Number(progMatch[1]) || 0 : 0);
+      const anchor = it.el && it.el.matches && it.el.matches("a[href]") ? it.el : (it.el && it.el.querySelector ? it.el.querySelector("a[href]") : null);
+      let url = "";
+      if (anchor) {
+        const href = String(anchor.getAttribute("href") || "").trim();
+        if (href && !/^javascript:/i.test(href)) {
+          try { url = new URL(href, window.location.href).href; } catch (_) {}
+        }
+      }
+      return {
+        externalId: it.key,
+        title: it.title,
+        url,
+        locator: "",
+        sectionTitle: state.currentCourseTitle || "",
+        kind: detectSubLessonKind(it.el, it.title, text),
+        durationSeconds,
+        progress,
+        completed,
+      };
+    });
+    return {
+      url: String(window.location.href || ""),
+      courses,
+    };
+  };
+
+  const emitSubCourses = (requestId, payload) => {
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify(payload));
+      let binary = "";
+      bytes.forEach((b) => { binary += String.fromCharCode(b); });
+      const encoded = btoa(binary);
+      const chunkSize = 800;
+      const chunks = encoded.match(new RegExp(".{1," + chunkSize + "}", "g")) || [""];
+      chunks.forEach((chunk, index) => {
+        window.setTimeout(() => {
+          const msg = "MTOOL_SUBCOURSES|" + requestId + "|" + index + "|" + chunks.length + "|" + encoded.length + "|" + chunk;
+          if (window.top === window) setTitleMessage(msg);
+          else {
+            try { window.top.postMessage({ __mtoolMedia: msg }, "*"); } catch (_) {}
+          }
+        }, index * 100);
+      });
+    } catch (_) {}
+  };
+
+  const reportSubCoursesIfNeeded = (items) => {
     if (provider !== "merchant") return false;
     if (state.currentCourseKind && state.currentCourseKind !== "video") return false;
-    if (state.subLessonSwitchingUntil && Date.now() < state.subLessonSwitchingUntil) return true;
-    if (state.subLessonInitialClickCount >= 6) return false;
+    if (!state.currentCourseTitle) return false;
+    const list = Array.isArray(items) ? items : extractSubLessonItems();
+    if (list.length < 2) return false;
+    // 若当前任务本身就是某个子小节，绝不再次拆分上报
+    if (list.some((it) => matchesSubLessonTitle(it.title, state.currentCourseTitle))) {
+      return false;
+    }
+    if (state.subCoursesReportedTitle === state.currentCourseTitle) {
+      return false;
+    }
+    state.subCoursesReportedTitle = state.currentCourseTitle;
+    state.subCoursesReportedAt = Date.now();
+    const payload = buildSubCoursePayload(list);
+    emitSubCourses("auto_" + Date.now(), payload);
+    setSubLessonDebug("subcourses_reported", { itemCount: list.length });
+    return true;
+  };
+
+  // 暴露给手动【展开子课程】命令复用当前页精确抓取
+  state.captureSubCourses = (requestId) => {
+    const items = extractSubLessonItems();
+    const payload = buildSubCoursePayload(items);
+    emitSubCourses(String(requestId || ("manual_" + Date.now())), payload);
+    return payload.courses.length;
+  };
+
+  const tryStartFirstSubLesson = () => {
+    // 课程详情封面页无原生 <video> 时，先上报子课程供后端拆分为目录树；若 5 秒内未切换为子任务，再自动点击首个未完成小节兜底
+    if (provider !== "merchant") return false;
+    if (state.currentCourseKind && state.currentCourseKind !== "video") return false;
+    if (state.subLessonSwitchingUntil && Date.now() < state.subLessonSwitchingUntil) {
+      setSubLessonDebug("start_cooldown");
+      return true;
+    }
+    if (state.subLessonInitialClickCount >= 6) {
+      setSubLessonDebug("start_retry_exhausted");
+      return false;
+    }
 
     const items = extractSubLessonItems();
-    if (!isNestedMultiSubLessonCourse(items)) return false;
+    if (reportSubCoursesIfNeeded(items)) {
+      return true;
+    }
+    if (state.subCoursesReportedTitle === state.currentCourseTitle && Date.now() - state.subCoursesReportedAt < 5000) {
+      return true;
+    }
+    const nested = isNestedMultiSubLessonCourse(items);
+    if (!nested) {
+      setSubLessonDebug("start_not_nested", { itemCount: items.length, titles: items.map((i) => i.title) });
+      return false;
+    }
 
     const playable = items.filter((it) => it.playable);
     const target =
       playable.find((it) => it.key === state.lastSubLessonKey && !it.completed) ||
       playable.find((it) => !it.completed);
     if (!target) {
+      setSubLessonDebug("start_no_pending", { itemCount: items.length, playableCount: playable.length });
       return false;
     }
 
@@ -974,6 +1189,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     state.subLessonInitialClickCount += 1;
     state.subLessonSwitchingUntil = Date.now() + 8000;
     persistCourseState();
+    setSubLessonDebug("start_clicked", { targetTitle: target.title, itemCount: items.length, playableCount: playable.length });
     clickSubLessonElement(target.el);
     return true;
   };
@@ -1573,6 +1789,12 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     // 1.1 若页面中有原生视频/音频：以视频自身的实际播放进度为主！
     if (allMedias.length > 0) {
       state.subLessonInitialClickCount = 0;
+      if (provider === "merchant" && state.currentCourseKind === "video" && state.currentCourseTitle) {
+        const subItems = extractSubLessonItems();
+        if (subItems.length >= 2 && !subItems.some((it) => matchesSubLessonTitle(it.title, state.currentCourseTitle))) {
+          reportSubCoursesIfNeeded(subItems);
+        }
+      }
       // 必须排除上一门课程遗留下来的陈旧媒体，除非该媒体在当前课程中激活播放过
       const finishedMedia = allMedias.find((m) =>
         (!state.staleMedias.has(m) || state.activePlayedMedias.has(m)) && (
@@ -1956,6 +2178,8 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     state.subLessonInitialClickCount = 0;
     state.subLessonSwitchingUntil = 0;
     state.lastFinishedSrc = "";
+    state.subCoursesReportedTitle = "";
+    state.subCoursesReportedAt = 0;
     state.activePlayedMedias = new WeakSet();
     try {
       getAccessibleDocs().forEach((doc) => {
@@ -4354,6 +4578,49 @@ fn decode_capture_buffer(buffer: &CaptureBuffer) -> Result<PageTopicCapture, Str
         })
 }
 
+fn merchant_subcourses_script(request_id: &str) -> String {
+    let req_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"manual\"".to_string());
+    format!(
+        r#"(() => {{
+          const reqId = {req_json};
+          if (window.__MTOOL_LEARNING_BRIDGE__ && typeof window.__MTOOL_LEARNING_BRIDGE__.captureSubCourses === "function") {{
+            window.__MTOOL_LEARNING_BRIDGE__.captureSubCourses(reqId);
+            return;
+          }}
+          const emitEmpty = () => {{
+            try {{
+              const bytes = new TextEncoder().encode(JSON.stringify({{ url: String(window.location.href || ""), courses: [] }}));
+              let binary = "";
+              bytes.forEach((b) => {{ binary += String.fromCharCode(b); }});
+              const encoded = btoa(binary);
+              document.title = "MTOOL_SUBCOURSES|" + reqId + "|0|1|" + encoded.length + "|" + encoded;
+            }} catch (_) {{}}
+          }};
+          emitEmpty();
+        }})();"#
+    )
+}
+
+fn decode_subcourses_buffer(buffer: &CaptureBuffer) -> Result<PageSubCoursesCapture, String> {
+    let joined = buffer
+        .chunks
+        .iter()
+        .filter_map(|part| part.as_ref())
+        .cloned()
+        .collect::<String>();
+    if joined.len() != buffer.encoded_len {
+        return Err("子课程数据分块不完整".to_string());
+    }
+    STANDARD
+        .decode(joined)
+        .map_err(|error| format!("解析子课程数据失败: {error}"))
+        .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+        .and_then(|json| {
+            serde_json::from_str::<PageSubCoursesCapture>(&json)
+                .map_err(|error| format!("子课程数据格式错误: {error}"))
+        })
+}
+
 fn handle_bridge_title(
     title: &str,
     provider: Provider,
@@ -4407,6 +4674,75 @@ fn handle_bridge_title(
             exchange.active_requests.remove(&request_id);
             exchange.started_requests.remove(&request_id);
             exchange.completed.insert(request_id, parsed);
+        }
+        return true;
+    }
+
+    if let Some(payload) = title.strip_prefix(BRIDGE_SUBCOURSES_PREFIX) {
+        let parts: Vec<&str> = payload.splitn(5, '|').collect();
+        if parts.len() != 5 {
+            return true;
+        }
+        let request_id = parts[0].to_string();
+        let index = parts[1].parse::<usize>().unwrap_or(0);
+        let total = parts[2].parse::<usize>().unwrap_or(0);
+        let encoded_len = parts[3].parse::<usize>().unwrap_or(0);
+        let chunk = parts[4].to_string();
+        if total == 0 || encoded_len == 0 || index >= total {
+            return true;
+        }
+        let is_manual = {
+            let exchange = captures.lock().unwrap_or_else(|error| error.into_inner());
+            exchange.sub_active_requests.contains(&request_id)
+        };
+        let is_auto = request_id.starts_with("auto_");
+        if !is_manual && !is_auto {
+            return true;
+        }
+        let parsed = {
+            let mut exchange = captures.lock().unwrap_or_else(|error| error.into_inner());
+            let buffer = exchange
+                .sub_buffers
+                .entry(request_id.clone())
+                .or_insert_with(|| CaptureBuffer {
+                    total,
+                    encoded_len,
+                    chunks: vec![None; total],
+                });
+            if buffer.total != total || buffer.encoded_len != encoded_len {
+                *buffer = CaptureBuffer {
+                    total,
+                    encoded_len,
+                    chunks: vec![None; total],
+                };
+            }
+            buffer.chunks[index] = Some(chunk);
+            if !buffer.chunks.iter().all(Option::is_some) {
+                return true;
+            }
+            let result = decode_subcourses_buffer(buffer);
+            exchange.sub_buffers.remove(&request_id);
+            if is_manual {
+                exchange.sub_active_requests.remove(&request_id);
+                exchange.sub_completed.insert(request_id, result);
+                return true;
+            }
+            result
+        };
+        if let Ok(sub_capture) = parsed {
+            if sub_capture.courses.len() >= 2 {
+                let mut rt = runtime.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(active) = rt.active.get(provider.key()) {
+                    if active.kind != "collection" {
+                        let parent_id = active.course_id.clone();
+                        rt.pending_subcourse_expansions.push((
+                            parent_id,
+                            sub_capture.url,
+                            sub_capture.courses,
+                        ));
+                    }
+                }
+            }
         }
         return true;
     }
@@ -4808,8 +5144,274 @@ fn normalize_kind(kind: &str) -> &'static str {
         "offline" => "offline",
         "slides" => "slides",
         "material" => "material",
+        "collection" => "collection",
         _ => "video",
     }
+}
+
+// 重新汇总单个目录父节点的进度、总时长与状态（仅基于其直接子节点）
+fn recalculate_collection(conn: &Connection, parent_id: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("SELECT status, progress, duration_seconds FROM video_courses WHERE parent_id=?1")
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![parent_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let total = rows.len() as f64;
+    let sum_progress: f64 = rows
+        .iter()
+        .map(|(status, prog, _)| if status == "completed" { 100.0 } else { (*prog).clamp(0.0, 100.0) })
+        .sum();
+    let avg_progress = ((sum_progress / total) * 10.0).round() / 10.0;
+    let total_duration: i64 = rows.iter().map(|(_, _, dur)| (*dur).max(0)).sum();
+    let has = |s: &str| rows.iter().any(|(st, _, _)| st == s);
+    let all_completed = rows.iter().all(|(st, _, _)| st == "completed");
+    let next_status = if has("playing") {
+        "playing"
+    } else if has("opening") {
+        "opening"
+    } else if has("verifying") {
+        "verifying"
+    } else if all_completed {
+        "completed"
+    } else if has("paused") {
+        "paused"
+    } else if has("attention") {
+        "attention"
+    } else if has("pending") {
+        "pending"
+    } else if has("skipped") {
+        "skipped"
+    } else {
+        "manual"
+    };
+    conn.execute(
+        "UPDATE video_courses
+         SET status=?2,
+             progress=?3,
+             duration_seconds=CASE WHEN ?4 > 0 THEN ?4 ELSE duration_seconds END,
+             last_error=NULL,
+             updated_at=?5
+         WHERE id=?1",
+        params![parent_id, next_status, avg_progress, total_duration, now()],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+// 重新汇总专题下所有目录父节点与专题级统计（专题计数仅统计叶子任务，排除 collection 目录行）
+fn recalculate_collections_and_topic(
+    conn: &Connection,
+    topic_id: &str,
+    preferred_progress: Option<f64>,
+    touch_synced_at: bool,
+) -> Result<(), String> {
+    let mut parent_stmt = conn
+        .prepare("SELECT id FROM video_courses WHERE topic_id=?1 AND kind='collection'")
+        .map_err(|error| error.to_string())?;
+    let parent_ids = parent_stmt
+        .query_map(params![topic_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    drop(parent_stmt);
+    for pid in parent_ids {
+        recalculate_collection(conn, &pid)?;
+    }
+
+    let (leaf_total, leaf_completed): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END), 0)
+             FROM video_courses
+             WHERE topic_id=?1 AND kind != 'collection'",
+            params![topic_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    let next_progress = if leaf_total > 0 && leaf_completed == leaf_total {
+        100.0
+    } else if let Some(p) = preferred_progress.filter(|v| *v > 0.0) {
+        p.clamp(0.0, 100.0)
+    } else if leaf_total > 0 {
+        (((leaf_completed as f64) / (leaf_total as f64)) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    if touch_synced_at {
+        conn.execute(
+            "UPDATE video_topics SET completed_count=?2, total_count=?3, progress=?4, last_synced_at=?5 WHERE id=?1",
+            params![topic_id, leaf_completed, leaf_total, next_progress, now()],
+        )
+        .map_err(|error| error.to_string())?;
+    } else {
+        conn.execute(
+            "UPDATE video_topics SET completed_count=?2, total_count=?3, progress=?4 WHERE id=?1",
+            params![topic_id, leaf_completed, leaf_total, next_progress],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+// 将包含 >= 2 个子小节的课程升格为 collection 目录，并无损合并写入子课程记录
+fn expand_course_children(
+    db_path: &PathBuf,
+    parent_course_id: &str,
+    page_url: &str,
+    children: Vec<PageCourseCapture>,
+) -> Result<usize, String> {
+    if children.len() < 2 {
+        return Ok(0);
+    }
+    let mut conn = Connection::open(db_path).map_err(|error| error.to_string())?;
+    let parent_row: Option<(String, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT topic_id, provider, external_id, title, parent_id FROM video_courses WHERE id=?1",
+            params![parent_course_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((topic_id, provider_key, parent_ext, parent_title, parent_of_parent)) = parent_row else {
+        return Ok(0);
+    };
+    // 防止子节点再次嵌套升格
+    if parent_of_parent.is_some() {
+        return Ok(0);
+    }
+    let timestamp = now();
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    tx.execute(
+        "UPDATE video_courses
+         SET kind='collection',
+             url=CASE WHEN ?2 != '' AND (url IS NULL OR url='' OR url LIKE '%studySubjectDetail%') THEN ?2 ELSE url END,
+             last_error=NULL,
+             updated_at=?3
+         WHERE id=?1",
+        params![parent_course_id, page_url.trim(), timestamp],
+    )
+    .map_err(|error| error.to_string())?;
+
+    let mut inserted_ids = Vec::new();
+    for (idx, child) in children.iter().enumerate() {
+        let kind = normalize_kind(&child.kind);
+        let safe_kind = if kind == "collection" { "video" } else { kind };
+        let child_key = if child.external_id.trim().is_empty() {
+            format!("{}-{idx}", child.title.trim())
+        } else {
+            child.external_id.trim().to_string()
+        };
+        let child_ext = format!("sub:{parent_ext}:{child_key}");
+        let child_id = stable_id(&[&topic_id, &child_ext]);
+        inserted_ids.push(child_id.clone());
+        let child_status = if child.completed || child.progress >= 100.0 {
+            "completed"
+        } else if safe_kind == "video" || safe_kind == "slides" || safe_kind == "material" {
+            "pending"
+        } else {
+            "manual"
+        };
+        let child_url = if is_same_page_url(&child.url, page_url) {
+            String::new()
+        } else {
+            child.url.trim().to_string()
+        };
+        tx.execute(
+            "INSERT INTO video_courses(
+               id,topic_id,parent_id,provider,external_id,title,url,locator,section_title,kind,
+               duration_seconds,progress,status,sort_order,last_error,updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15)
+             ON CONFLICT(topic_id,external_id) DO UPDATE SET
+               parent_id=excluded.parent_id,
+               title=excluded.title,
+               url=CASE WHEN excluded.url != '' THEN excluded.url ELSE video_courses.url END,
+               section_title=excluded.section_title,
+               kind=excluded.kind,
+               duration_seconds=CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE video_courses.duration_seconds END,
+               progress=CASE
+                 WHEN excluded.status='completed' OR excluded.progress >= 100.0 THEN 100.0
+                 WHEN video_courses.status='completed' THEN 100.0
+                 WHEN excluded.progress > video_courses.progress THEN excluded.progress
+                 ELSE video_courses.progress
+               END,
+               status=CASE
+                 WHEN excluded.status='completed' OR excluded.progress >= 100.0 THEN 'completed'
+                 WHEN video_courses.status IN('completed','opening','playing','verifying','paused','skipped','attention') THEN video_courses.status
+                 ELSE excluded.status
+               END,
+               sort_order=excluded.sort_order,
+               updated_at=excluded.updated_at",
+            params![
+                child_id,
+                topic_id,
+                parent_course_id,
+                provider_key,
+                child_ext,
+                child.title.trim(),
+                child_url,
+                child.locator,
+                parent_title,
+                safe_kind,
+                child.duration_seconds,
+                child.progress,
+                child_status,
+                idx as i64,
+                timestamp,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    if !inserted_ids.is_empty() {
+        let placeholders = inserted_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let del_sql = format!(
+            "DELETE FROM video_courses WHERE parent_id=?1 AND status NOT IN ('opening','playing','verifying','paused','skipped','attention') AND id NOT IN ({placeholders})"
+        );
+        let mut del_params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        del_params.push(&parent_course_id);
+        for cid in &inserted_ids {
+            del_params.push(cid);
+        }
+        tx.execute(&del_sql, rusqlite::params_from_iter(del_params))
+            .map_err(|error| error.to_string())?;
+    }
+    recalculate_collections_and_topic(&tx, &topic_id, None, false)?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(children.len())
+}
+
+// 消费自动回传的多小节展开队列，并将升格为目录的父课程移出活跃播放槽位
+fn flush_pending_subcourse_expansions(state: &VideoTaskState) -> Result<bool, String> {
+    let pending = {
+        let mut rt = state.runtime.lock().unwrap_or_else(|error| error.into_inner());
+        std::mem::take(&mut rt.pending_subcourse_expansions)
+    };
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let mut expanded_any = false;
+    for (parent_id, page_url, children) in pending {
+        match expand_course_children(state.db_path.as_ref(), &parent_id, &page_url, children) {
+            Ok(count) if count >= 2 => {
+                expanded_any = true;
+                let mut rt = state.runtime.lock().unwrap_or_else(|error| error.into_inner());
+                rt.active.retain(|_, active| active.course_id != parent_id);
+            }
+            _ => {}
+        }
+    }
+    Ok(expanded_any)
 }
 
 fn import_capture(
@@ -4894,9 +5496,15 @@ fn import_capture(
                    title=excluded.title,
                    url=CASE WHEN excluded.url != '' THEN excluded.url ELSE video_courses.url END,
                    locator=excluded.locator,
-                   section_title=excluded.section_title,kind=excluded.kind,
-                   duration_seconds=CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE video_courses.duration_seconds END,
+                   section_title=excluded.section_title,
+                   kind=CASE WHEN video_courses.kind='collection' THEN 'collection' ELSE excluded.kind END,
+                   duration_seconds=CASE
+                     WHEN video_courses.kind='collection' THEN video_courses.duration_seconds
+                     WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds
+                     ELSE video_courses.duration_seconds
+                   END,
                    progress=CASE
+                     WHEN video_courses.kind='collection' THEN video_courses.progress
                      WHEN excluded.status='completed' OR excluded.progress >= 100.0 THEN 100.0
                      WHEN ?3='ulearn' AND excluded.status='pending' AND excluded.progress <= 0.0 THEN 0.0
                      WHEN video_courses.status IN('opening','playing','verifying','paused','skipped','attention') AND video_courses.progress > excluded.progress THEN video_courses.progress
@@ -4904,6 +5512,7 @@ fn import_capture(
                      ELSE excluded.progress
                    END,
                    status=CASE
+                     WHEN video_courses.kind='collection' THEN video_courses.status
                      WHEN excluded.status='completed' OR excluded.progress >= 100.0 THEN 'completed'
                      WHEN ?3='ulearn' AND excluded.status='pending' AND excluded.progress <= 0.0 THEN 'pending'
                      WHEN video_courses.status='completed' AND excluded.progress <= 0.0 AND excluded.kind NOT IN ('video','slides','material') THEN 'completed'
@@ -4940,7 +5549,7 @@ fn import_capture(
     if !current_course_ids.is_empty() {
         let placeholders = current_course_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "DELETE FROM video_courses WHERE topic_id = ?1 AND status NOT IN ('opening', 'playing', 'verifying', 'paused', 'skipped', 'attention') AND id NOT IN ({placeholders})"
+            "DELETE FROM video_courses WHERE topic_id = ?1 AND parent_id IS NULL AND status NOT IN ('opening', 'playing', 'verifying', 'paused', 'skipped', 'attention') AND id NOT IN ({placeholders})"
         );
         let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::new();
         params_vec.push(&topic_id);
@@ -4950,29 +5559,30 @@ fn import_capture(
         transaction
             .execute(&sql, rusqlite::params_from_iter(params_vec))
             .map_err(|error| error.to_string())?;
+        // 清理父节点已被删除的孤立子课程
+        transaction
+            .execute(
+                "DELETE FROM video_courses WHERE topic_id=?1 AND parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM video_courses WHERE topic_id=?1)",
+                params![topic_id],
+            )
+            .map_err(|error| error.to_string())?;
     }
-    transaction
-        .execute(
-            "UPDATE video_topics SET 
-             completed_count = (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed'),
-             total_count = (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1),
-             progress = CASE
-               WHEN (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed') = (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1) AND (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1) > 0 THEN 100.0
-               WHEN ?2 > 0.0 THEN ?2
-               ELSE
-                 ROUND((CAST((SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed') AS REAL) / MAX(1, (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1))) * 100.0, 1)
-             END
-             WHERE id=?1",
-            params![topic_id, capture.progress],
+    let has_collections: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND kind='collection'",
+            params![topic_id],
+            |row| row.get(0),
         )
-        .map_err(|error| error.to_string())?;
+        .unwrap_or(0);
+    let preferred_progress = if has_collections > 0 { None } else { Some(capture.progress) };
+    recalculate_collections_and_topic(&transaction, &topic_id, preferred_progress, false)?;
 
     let (db_completed, db_manual): (usize, usize) = transaction
         .query_row(
             "SELECT 
                COALESCE(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END), 0),
                COALESCE(SUM(CASE WHEN status='manual' THEN 1 ELSE 0 END), 0)
-             FROM video_courses WHERE topic_id=?1",
+             FROM video_courses WHERE topic_id=?1 AND kind != 'collection'",
             params![topic_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -5032,21 +5642,22 @@ fn is_phase_or_section_title(title: &str) -> bool {
 fn load_course(path: &PathBuf, course_id: &str) -> Result<CourseRecord, String> {
     let conn = Connection::open(path).map_err(|error| error.to_string())?;
     conn.query_row(
-        "SELECT id,topic_id,provider,url,locator,kind,title,section_title,duration_seconds,progress FROM video_courses WHERE id=?1",
+        "SELECT id,topic_id,parent_id,provider,url,locator,kind,title,section_title,duration_seconds,progress FROM video_courses WHERE id=?1",
         params![course_id],
         |row| {
-            let provider: String = row.get(2)?;
+            let provider: String = row.get(3)?;
             Ok(CourseRecord {
                 id: row.get(0)?,
                 topic_id: row.get(1)?,
+                parent_id: row.get(2)?,
                 provider: Provider::parse(&provider).unwrap_or(Provider::Ulearn),
-                url: row.get(3)?,
-                locator: row.get(4)?,
-                kind: row.get(5)?,
-                title: row.get(6)?,
-                section_title: row.get(7)?,
-                duration_seconds: row.get(8)?,
-                progress: row.get(9)?,
+                url: row.get(4)?,
+                locator: row.get(5)?,
+                kind: row.get(6)?,
+                title: row.get(7)?,
+                section_title: row.get(8)?,
+                duration_seconds: row.get(9)?,
+                progress: row.get(10)?,
             })
         },
     )
@@ -5208,22 +5819,32 @@ async fn open_course(
         return Ok(());
     }
     let topic_url = topic_url(state.db_path.as_ref(), &course.topic_id)?;
-    if has_distinct_course_url(&course.url, &topic_url) {
+    let anchor_url = if let Some(parent_id) = course.parent_id.as_deref() {
+        load_course(state.db_path.as_ref(), parent_id)
+            .ok()
+            .map(|p| p.url)
+            .filter(|u| has_distinct_course_url(u, &topic_url))
+            .unwrap_or_else(|| topic_url.clone())
+    } else {
+        topic_url.clone()
+    };
+    if has_distinct_course_url(&course.url, &topic_url) && has_distinct_course_url(&course.url, &anchor_url) {
         let url = course.url.parse::<tauri::Url>().map_err(|error| format!("课程网址无效: {error}"))?;
         if !provider_accepts_url(course.provider, &url) {
             return Err("课程链接跳转到了非教学平台域名，已阻止自动打开".to_string());
         }
         window.navigate(url).map_err(|error| error.to_string())?;
     } else {
-        let topic_target = topic_url.parse::<tauri::Url>().map_err(|error| error.to_string())?;
+        let anchor_target = anchor_url.parse::<tauri::Url>().map_err(|error| error.to_string())?;
         let current_url = window.url().ok();
-        let already_at_topic = current_url.as_ref().map(|cur| is_same_page_url(cur.as_str(), &topic_url)).unwrap_or(false);
-        if !already_at_topic {
-            window.navigate(topic_target).map_err(|error| error.to_string())?;
+        let already_at_anchor = current_url.as_ref().map(|cur| is_same_page_url(cur.as_str(), &anchor_url)).unwrap_or(false);
+        if !already_at_anchor {
+            window.navigate(anchor_target).map_err(|error| error.to_string())?;
         }
-        let click_script = course_click_script(&course.title, &course.section_title, &course.locator, course.provider);
-        let delays = topic_click_delays(already_at_topic);
-        spawn_topic_card_clicker(window.clone(), state.clone(), course.provider, course.id.clone(), click_script, topic_url, delays, token, auto_play);
+        let section_for_click = if course.parent_id.is_some() { "" } else { course.section_title.as_str() };
+        let click_script = course_click_script(&course.title, section_for_click, &course.locator, course.provider);
+        let delays = topic_click_delays(already_at_anchor);
+        spawn_topic_card_clicker(window.clone(), state.clone(), course.provider, course.id.clone(), click_script, anchor_url, delays, token, auto_play);
     }
     if auto_play {
         spawn_autoplay_poller(window, state.clone(), course.provider, course.title.clone(), course.kind.clone(), initial_time, course.progress, token);
@@ -5253,13 +5874,19 @@ fn next_pending(
         .query_row(
             "SELECT c.id FROM video_courses c
          JOIN video_topics t ON t.id=c.topic_id
+         LEFT JOIN video_courses p ON p.id=c.parent_id
          LEFT JOIN video_queue_lanes lane ON lane.provider=COALESCE(?1, 'all')
          LEFT JOIN video_queue_lanes platform ON platform.provider=c.provider
          WHERE c.status IN ('pending','paused') AND c.kind IN ('video','slides','material')
            AND (?1 IS NULL OR c.provider=?1) AND platform.blocked_reason IS NULL
          ORDER BY CASE WHEN c.topic_id=lane.topic_id THEN 0 ELSE 1 END,
                   CASE WHEN c.status='paused' THEN 0 ELSE 1 END,
-                  t.rowid,c.sort_order,c.title,c.id LIMIT 1",
+                  t.rowid,
+                  COALESCE(p.sort_order, c.sort_order),
+                  CASE WHEN c.parent_id IS NULL THEN 0 ELSE 1 END,
+                  c.sort_order,
+                  c.title,
+                  c.id LIMIT 1",
             params![provider.map(Provider::key)],
             |row| row.get(0),
         )
@@ -5508,6 +6135,7 @@ pub async fn get_video_task_dashboard(
     state: tauri::State<'_, VideoTaskState>,
 ) -> Result<VideoTaskDashboard, String> {
     let _guard = state.queue_tick.lock().await;
+    let _ = flush_pending_subcourse_expansions(state.inner());
     let conn = Connection::open(state.db_path.as_ref()).map_err(|error| error.to_string())?;
     let runtime_active = state
         .runtime
@@ -5547,7 +6175,7 @@ pub async fn get_video_task_dashboard(
     {
         let mut course_stmt = conn
             .prepare(
-                "SELECT id,title,url,section_title,kind,duration_seconds,progress,status,last_error
+                "SELECT id,parent_id,title,url,section_title,kind,duration_seconds,progress,status,last_error
                  FROM video_courses WHERE topic_id=?1 ORDER BY sort_order,title,id",
             )
             .map_err(|error| error.to_string())?;
@@ -5555,21 +6183,23 @@ pub async fn get_video_task_dashboard(
             .query_map(params![id], |row| {
                 Ok(CourseItem {
                     id: row.get(0)?,
-                    title: row.get(1)?,
-                    url: row.get(2)?,
-                    section_title: row.get(3)?,
-                    kind: row.get(4)?,
-                    duration_seconds: row.get(5)?,
-                    progress: row.get(6)?,
-                    status: row.get(7)?,
-                    last_error: row.get(8)?,
+                    parent_id: row.get(1)?,
+                    title: row.get(2)?,
+                    url: row.get(3)?,
+                    section_title: row.get(4)?,
+                    kind: row.get(5)?,
+                    duration_seconds: row.get(6)?,
+                    progress: row.get(7)?,
+                    status: row.get(8)?,
+                    last_error: row.get(9)?,
+                    children: Vec::new(),
                 })
             })
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
 
-        let mut mapped_courses = Vec::new();
+        let mut all_courses = Vec::new();
         for mut course in courses {
             if let Some(active) = runtime_active.values().find(|a| a.course_id == course.id) {
                 course.status = match active.phase.as_str() {
@@ -5582,22 +6212,73 @@ pub async fn get_video_task_dashboard(
                     course.progress =
                         ((active.current_time / active.duration) * 100.0).clamp(0.0, 100.0);
                 }
-            } else if matches!(course.status.as_str(), "opening" | "playing" | "verifying") {
+            } else if matches!(course.status.as_str(), "opening" | "playing" | "verifying")
+                && course.kind != "collection"
+            {
                 course.status = "paused".to_string();
             }
             if !matches!(course.status.as_str(), "attention" | "paused" | "skipped") {
                 course.last_error = None;
             }
-            stats.total += 1;
-            match course.status.as_str() {
-                "completed" => stats.completed += 1,
-                "pending" => stats.pending += 1,
-                "paused" => stats.paused += 1,
-                "skipped" => stats.skipped += 1,
-                "opening" | "playing" | "verifying" => stats.running += 1,
-                "manual" => stats.manual += 1,
-                "attention" => stats.attention += 1,
-                _ => {}
+            // 仅统计叶子任务，避免 collection 目录行重复计数
+            if course.kind != "collection" {
+                stats.total += 1;
+                match course.status.as_str() {
+                    "completed" => stats.completed += 1,
+                    "pending" => stats.pending += 1,
+                    "paused" => stats.paused += 1,
+                    "skipped" => stats.skipped += 1,
+                    "opening" | "playing" | "verifying" => stats.running += 1,
+                    "manual" => stats.manual += 1,
+                    "attention" => stats.attention += 1,
+                    _ => {}
+                }
+            }
+            all_courses.push(course);
+        }
+
+        // 组装顶层列表 + collection 子课程树
+        let mut children_by_parent: HashMap<String, Vec<CourseItem>> = HashMap::new();
+        let mut top_courses = Vec::new();
+        for course in all_courses {
+            if let Some(pid) = course.parent_id.clone() {
+                children_by_parent.entry(pid).or_default().push(course);
+            } else {
+                top_courses.push(course);
+            }
+        }
+        let mut mapped_courses = Vec::with_capacity(top_courses.len());
+        for mut course in top_courses {
+            if let Some(children) = children_by_parent.remove(&course.id) {
+                let total_len = children.len() as f64;
+                if total_len > 0.0 {
+                    let sum_prog: f64 = children
+                        .iter()
+                        .map(|c| if c.status == "completed" { 100.0 } else { c.progress.clamp(0.0, 100.0) })
+                        .sum();
+                    course.progress = ((sum_prog / total_len) * 10.0).round() / 10.0;
+                    let has = |s: &str| children.iter().any(|c| c.status == s);
+                    course.status = if has("playing") {
+                        "playing".to_string()
+                    } else if has("opening") {
+                        "opening".to_string()
+                    } else if has("verifying") {
+                        "verifying".to_string()
+                    } else if children.iter().all(|c| c.status == "completed") {
+                        "completed".to_string()
+                    } else if has("paused") {
+                        "paused".to_string()
+                    } else if has("attention") {
+                        "attention".to_string()
+                    } else if has("pending") {
+                        "pending".to_string()
+                    } else if has("skipped") {
+                        "skipped".to_string()
+                    } else {
+                        "manual".to_string()
+                    };
+                }
+                course.children = children;
             }
             mapped_courses.push(course);
         }
@@ -6000,6 +6681,7 @@ pub async fn tick_video_queue(
 ) -> Result<(), String> {
     // 开始按钮和 2.5 秒轮询共用调度锁，避免首次创建窗口时重复启动同一课程。
     let _tick_guard = state.queue_tick.lock().await;
+    let _ = flush_pending_subcourse_expansions(state.inner());
     let settings = state
         .settings
         .lock()
@@ -6048,16 +6730,7 @@ pub async fn tick_video_queue(
                 params![active.course_id, duration_secs, timestamp],
             )
             .map_err(|error| error.to_string())?;
-            conn.execute(
-                "UPDATE video_topics SET 
-                 completed_count = (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed'),
-                 total_count = (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1),
-                 progress = ROUND((CAST((SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed') AS REAL) / MAX(1, (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1))) * 100.0, 1),
-                 last_synced_at = ?2
-                 WHERE id=?1",
-                params![active.topic_id, timestamp],
-            )
-            .map_err(|error| error.to_string())?;
+            recalculate_collections_and_topic(&conn, &active.topic_id, None, true)?;
 
             state
                 .runtime
@@ -6504,6 +7177,93 @@ pub async fn retry_video_course(
 }
 
 #[tauri::command]
+pub async fn expand_video_course(
+    app: AppHandle,
+    state: tauri::State<'_, VideoTaskState>,
+    course_id: String,
+) -> Result<ExpandCourseResult, String> {
+    let _guard = state.queue_tick.lock().await;
+    let course = load_course(state.db_path.as_ref(), &course_id)?;
+    if course.provider != Provider::Merchant {
+        return Ok(ExpandCourseResult { expanded: false, child_count: 0 });
+    }
+    if course.parent_id.is_some() {
+        return Ok(ExpandCourseResult { expanded: false, child_count: 0 });
+    }
+    // 暂停队列避免手动探查子课程时被后台切课打扰
+    {
+        let mut settings = state.settings.lock().unwrap_or_else(|error| error.into_inner());
+        if settings.running {
+            settings.running = false;
+            let _ = persist_settings(state.db_path.as_ref(), &settings);
+        }
+    }
+    open_course(&app, state.inner(), &course, false).await?;
+    let window = ensure_browser_window(&app, state.inner(), course.provider, true).await?;
+    let request_id = format!("manual_{}_{}", now(), CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed));
+    {
+        let mut exchange = state.captures.lock().unwrap_or_else(|error| error.into_inner());
+        exchange.sub_active_requests.insert(request_id.clone());
+    }
+    // 给单页应用渲染右侧章节目录留出短暂轮询窗口（最多约 12 秒）
+    let mut final_capture: Option<PageSubCoursesCapture> = None;
+    for delay_ms in [700u64, 1000, 1400, 1800, 2200, 2500, 2500] {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let round_req = format!("{request_id}_{}", CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed));
+        {
+            let mut exchange = state.captures.lock().unwrap_or_else(|error| error.into_inner());
+            exchange.sub_active_requests.insert(round_req.clone());
+        }
+        let _ = window.eval(merchant_subcourses_script(&round_req));
+        let deadline = Instant::now() + Duration::from_millis(1600);
+        let mut round_res = None;
+        while Instant::now() < deadline {
+            if let Some(res) = state
+                .captures
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .sub_completed
+                .remove(&round_req)
+            {
+                round_res = Some(res);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        {
+            let mut exchange = state.captures.lock().unwrap_or_else(|error| error.into_inner());
+            exchange.sub_active_requests.remove(&round_req);
+            exchange.sub_buffers.remove(&round_req);
+        }
+        if let Some(Ok(cap)) = round_res {
+            if cap.courses.len() >= 2 {
+                final_capture = Some(cap);
+                break;
+            }
+            if final_capture.is_none() {
+                final_capture = Some(cap);
+            }
+        }
+    }
+    {
+        let mut exchange = state.captures.lock().unwrap_or_else(|error| error.into_inner());
+        exchange.sub_active_requests.remove(&request_id);
+        exchange.sub_buffers.remove(&request_id);
+        exchange.sub_completed.remove(&request_id);
+    }
+    if let Some(cap) = final_capture {
+        if cap.courses.len() >= 2 {
+            let count = expand_course_children(state.db_path.as_ref(), &course.id, &cap.url, cap.courses)?;
+            let mut rt = state.runtime.lock().unwrap_or_else(|error| error.into_inner());
+            rt.active.retain(|_, active| active.course_id != course.id);
+            return Ok(ExpandCourseResult { expanded: count >= 2, child_count: count });
+        }
+        return Ok(ExpandCourseResult { expanded: false, child_count: cap.courses.len() });
+    }
+    Ok(ExpandCourseResult { expanded: false, child_count: 0 })
+}
+
+#[tauri::command]
 pub async fn complete_video_course(
     app: AppHandle,
     state: tauri::State<'_, VideoTaskState>,
@@ -6511,6 +7271,27 @@ pub async fn complete_video_course(
 ) -> Result<(), String> {
     let _guard = state.queue_tick.lock().await;
     let conn = Connection::open(state.db_path.as_ref()).map_err(|error| error.to_string())?;
+    let (topic_id, kind): (String, String) = conn
+        .query_row(
+            "SELECT topic_id, kind FROM video_courses WHERE id=?1",
+            params![course_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    let target_ids: HashSet<String> = if kind == "collection" {
+        let mut stmt = conn
+            .prepare("SELECT id FROM video_courses WHERE parent_id=?1")
+            .map_err(|error| error.to_string())?;
+        let mut ids: HashSet<String> = stmt
+            .query_map(params![course_id], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        ids.insert(course_id.clone());
+        ids
+    } else {
+        HashSet::from([course_id.clone()])
+    };
     let active_courses = state
         .runtime
         .lock()
@@ -6519,7 +7300,7 @@ pub async fn complete_video_course(
         .clone();
     for active in active_courses
         .values()
-        .filter(|active| active.course_id == course_id)
+        .filter(|active| target_ids.contains(&active.course_id))
     {
         pause_player(&app, state.inner(), active.provider);
         state
@@ -6530,30 +7311,21 @@ pub async fn complete_video_course(
             .remove(active.provider.key());
     }
     let timestamp = now();
-    let topic_id: String = conn
-        .query_row(
-            "SELECT topic_id FROM video_courses WHERE id=?1",
-            params![course_id],
-            |row| row.get(0),
+    if kind == "collection" {
+        conn.execute(
+            "UPDATE video_courses SET status='completed',progress=100.0,last_error=NULL,updated_at=?2 WHERE parent_id=?1",
+            params![course_id, timestamp],
         )
         .map_err(|error| error.to_string())?;
+    }
     conn.execute(
         "UPDATE video_courses SET status='completed',progress=100.0,last_error=NULL,updated_at=?2 WHERE id=?1",
         params![course_id, timestamp],
     )
     .map_err(|error| error.to_string())?;
-    conn.execute(
-        "UPDATE video_topics SET 
-         completed_count = (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed'),
-         total_count = (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1),
-         progress = ROUND((CAST((SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed') AS REAL) / MAX(1, (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1))) * 100.0, 1),
-         last_synced_at = ?2
-         WHERE id=?1",
-        params![topic_id, timestamp],
-    )
-    .map_err(|error| error.to_string())?;
+    recalculate_collections_and_topic(&conn, &topic_id, None, true)?;
     let mut runtime = state.runtime.lock().unwrap_or_else(|error| error.into_inner());
-    runtime.active.retain(|_, active| active.course_id != course_id);
+    runtime.active.retain(|_, active| !target_ids.contains(&active.course_id));
     Ok(())
 }
 
@@ -6621,11 +7393,7 @@ pub async fn reset_video_topic(
         params![topic_id, now()],
     )
     .map_err(|error| error.to_string())?;
-    conn.execute(
-        "UPDATE video_topics SET progress=0,completed_count=0,last_synced_at=?2 WHERE id=?1",
-        params![topic_id, now()],
-    )
-    .map_err(|error| error.to_string())?;
+    recalculate_collections_and_topic(&conn, &topic_id, None, true)?;
     Ok(())
 }
 
@@ -6636,24 +7404,27 @@ pub async fn reset_video_course(
 ) -> Result<(), String> {
     let _guard = state.queue_tick.lock().await;
     let course = load_course(state.db_path.as_ref(), &course_id)?;
-    let next_status = if course.kind == "video" || course.kind == "slides" || course.kind == "material" {
-        "pending"
-    } else {
-        "manual"
-    };
     let conn = Connection::open(state.db_path.as_ref()).map_err(|error| error.to_string())?;
-    conn.execute(
-        "UPDATE video_courses SET status=?2,progress=0,last_error=NULL,updated_at=?3 WHERE id=?1",
-        params![course_id, next_status, now()],
-    )
-    .map_err(|error| error.to_string())?;
-    let _ = conn.execute(
-        "UPDATE video_topics SET
-         completed_count = (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed'),
-         progress = ROUND((CAST((SELECT COUNT(*) FROM video_courses WHERE topic_id=?1 AND status='completed') AS REAL) / MAX(1, (SELECT COUNT(*) FROM video_courses WHERE topic_id=?1))) * 100.0, 1)
-         WHERE id=?1",
-        params![course.topic_id],
-    );
+    if course.kind == "collection" {
+        conn.execute(
+            "UPDATE video_courses SET status='pending',progress=0,last_error=NULL,updated_at=?2
+             WHERE parent_id=?1 AND kind IN ('video', 'slides', 'material')",
+            params![course_id, now()],
+        )
+        .map_err(|error| error.to_string())?;
+    } else {
+        let next_status = if course.kind == "video" || course.kind == "slides" || course.kind == "material" {
+            "pending"
+        } else {
+            "manual"
+        };
+        conn.execute(
+            "UPDATE video_courses SET status=?2,progress=0,last_error=NULL,updated_at=?3 WHERE id=?1",
+            params![course_id, next_status, now()],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    recalculate_collections_and_topic(&conn, &course.topic_id, None, false)?;
     Ok(())
 }
 
@@ -8850,5 +9621,251 @@ mod tests {
             assert_eq!(act.duration, 900.0);
             assert_eq!(act.last_advanced_time, 1.5);
         }
+    }
+
+    #[test]
+    fn test_expand_course_children_and_sync_preserves_hierarchy() {
+        let f = QueueFixture::new();
+        Connection::open(&f.path)
+            .unwrap()
+            .execute("DELETE FROM video_topics", [])
+            .unwrap();
+        let make_topic = || PageTopicCapture {
+            title: "洞察AI时代变革，赋能创新实战课程".into(),
+            url: "https://ys.example.com/#/studySubjectDetail?id=100".into(),
+            progress: 0.0,
+            total_count: 2,
+            completed_count: 0,
+            courses: vec![
+                PageCourseCapture {
+                    external_id: "c-parent".into(),
+                    title: "通用文字类AI工具".into(),
+                    url: "https://ys.example.com/#/courseDetail?id=200".into(),
+                    locator: "".into(),
+                    section_title: "02银联商务AI办公实战".into(),
+                    kind: "video".into(),
+                    duration_seconds: 4080,
+                    progress: 47.0,
+                    completed: false,
+                },
+                PageCourseCapture {
+                    external_id: "c-next".into(),
+                    title: "音视频与图像AI工具".into(),
+                    url: "https://ys.example.com/#/courseDetail?id=201".into(),
+                    locator: "".into(),
+                    section_title: "02银联商务AI办公实战".into(),
+                    kind: "video".into(),
+                    duration_seconds: 2340,
+                    progress: 0.0,
+                    completed: false,
+                },
+            ],
+        };
+        let summary = import_capture(&f.state, Provider::Merchant, make_topic()).unwrap();
+        let parent_id = stable_id(&[&summary.topic_id, "c-parent"]);
+
+        // 1. 单个子课程不会升格为目录
+        let single = expand_course_children(
+            &f.path,
+            &parent_id,
+            "https://ys.example.com/#/courseDetail?id=200",
+            vec![PageCourseCapture {
+                external_id: "only1".into(),
+                title: "01. 唯一视频".into(),
+                url: "".into(),
+                locator: "".into(),
+                section_title: "通用文字类AI工具".into(),
+                kind: "video".into(),
+                duration_seconds: 600,
+                progress: 0.0,
+                completed: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(single, 0);
+        assert_eq!(load_course(&f.path, &parent_id).unwrap().kind, "video");
+
+        // 2. 拆出 3 个子小节 -> 父节点升格 collection，进度汇总均值 (100+56+0)/3 = 52.0
+        let count = expand_course_children(
+            &f.path,
+            &parent_id,
+            "https://ys.example.com/#/courseDetail?id=200",
+            vec![
+                PageCourseCapture {
+                    external_id: "s1".into(),
+                    title: "01. 一线业务场景实操".into(),
+                    url: "".into(),
+                    locator: "".into(),
+                    section_title: "通用文字类AI工具".into(),
+                    kind: "video".into(),
+                    duration_seconds: 1200,
+                    progress: 100.0,
+                    completed: true,
+                },
+                PageCourseCapture {
+                    external_id: "s2".into(),
+                    title: "02. AI沟通核心技巧".into(),
+                    url: "".into(),
+                    locator: "".into(),
+                    section_title: "通用文字类AI工具".into(),
+                    kind: "video".into(),
+                    duration_seconds: 1500,
+                    progress: 56.0,
+                    completed: false,
+                },
+                PageCourseCapture {
+                    external_id: "s3".into(),
+                    title: "03. 全办公场景覆盖".into(),
+                    url: "".into(),
+                    locator: "".into(),
+                    section_title: "通用文字类AI工具".into(),
+                    kind: "video".into(),
+                    duration_seconds: 1380,
+                    progress: 0.0,
+                    completed: false,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(count, 3);
+        let parent = load_course(&f.path, &parent_id).unwrap();
+        assert_eq!(parent.kind, "collection");
+        assert!((parent.progress - 52.0).abs() < 0.2);
+
+        // 3. 专题计数仅算叶子任务（3 个子课程 + 1 个兄弟课程 = 4，已完成 1）
+        let conn = Connection::open(&f.path).unwrap();
+        let (total, done): (i64, i64) = conn
+            .query_row(
+                "SELECT total_count, completed_count FROM video_topics WHERE id=?1",
+                params![summary.topic_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(done, 1);
+
+        // 4. next_pending 跳过 collection 与已完成 s1，精准命中 s2
+        let next = next_pending(&f.path, Some(Provider::Merchant)).unwrap().unwrap();
+        assert_eq!(next.title, "02. AI沟通核心技巧");
+        assert_eq!(next.parent_id.as_deref(), Some(parent_id.as_str()));
+
+        // 5. 重新同步外层专题后，collection 类型和所有子课程及其进度均完好保留
+        import_capture(&f.state, Provider::Merchant, make_topic()).unwrap();
+        let parent_after = load_course(&f.path, &parent_id).unwrap();
+        assert_eq!(parent_after.kind, "collection");
+        let child_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM video_courses WHERE parent_id=?1",
+                params![parent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_count, 3);
+        let s2_prog: f64 = conn
+            .query_row(
+                "SELECT progress FROM video_courses WHERE parent_id=?1 AND title='02. AI沟通核心技巧'",
+                params![parent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!((s2_prog - 56.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_handle_bridge_title_auto_subcourses_queues_expansion() {
+        let f = QueueFixture::new();
+        Connection::open(&f.path)
+            .unwrap()
+            .execute("DELETE FROM video_topics", [])
+            .unwrap();
+        let summary = import_capture(
+            &f.state,
+            Provider::Merchant,
+            PageTopicCapture {
+                title: "专题".into(),
+                url: "https://ys.example.com/#/studySubjectDetail?id=1".into(),
+                progress: 0.0,
+                total_count: 1,
+                completed_count: 0,
+                courses: vec![PageCourseCapture {
+                    external_id: "p1".into(),
+                    title: "通用文字类AI工具".into(),
+                    url: "https://ys.example.com/#/courseDetail?id=10".into(),
+                    locator: "".into(),
+                    section_title: "02".into(),
+                    kind: "video".into(),
+                    duration_seconds: 3000,
+                    progress: 0.0,
+                    completed: false,
+                }],
+            },
+        )
+        .unwrap();
+        let parent_id = stable_id(&[&summary.topic_id, "p1"]);
+        f.state.runtime.lock().unwrap().active.insert(
+            "merchant".to_string(),
+            ActiveCourse {
+                course_id: parent_id.clone(),
+                topic_id: summary.topic_id,
+                provider: Provider::Merchant,
+                kind: "video".into(),
+                course_title: "通用文字类AI工具".into(),
+                started_at: now(),
+                phase: "opening".into(),
+                phase_since: now(),
+                last_media_at: now(),
+                last_progress_at: now(),
+                last_advanced_time: 0.0,
+                current_time: 0.0,
+                duration: 3000.0,
+            },
+        );
+        let json = serde_json::json!({
+            "url": "https://ys.example.com/#/courseDetail?id=10",
+            "courses": [
+                {
+                    "externalId": "sub1",
+                    "title": "01. 子节一",
+                    "url": "",
+                    "locator": "",
+                    "sectionTitle": "通用文字类AI工具",
+                    "kind": "video",
+                    "durationSeconds": 1000,
+                    "progress": 100.0,
+                    "completed": true
+                },
+                {
+                    "externalId": "sub2",
+                    "title": "02. 子节二",
+                    "url": "",
+                    "locator": "",
+                    "sectionTitle": "通用文字类AI工具",
+                    "kind": "video",
+                    "durationSeconds": 2000,
+                    "progress": 20.0,
+                    "completed": false
+                }
+            ]
+        })
+        .to_string();
+        let encoded = STANDARD.encode(json.as_bytes());
+        let msg = format!(
+            "MTOOL_SUBCOURSES|auto_1|0|1|{}|{encoded}",
+            encoded.len()
+        );
+        assert!(handle_bridge_title(
+            &msg,
+            Provider::Merchant,
+            &f.state.captures,
+            &f.state.runtime,
+        ));
+        assert!(flush_pending_subcourse_expansions(&f.state).unwrap());
+        // 父课程已升格为目录并移出 active
+        assert_eq!(load_course(&f.path, &parent_id).unwrap().kind, "collection");
+        assert!(!f.state.runtime.lock().unwrap().active.contains_key("merchant"));
+        assert_eq!(
+            next_pending(&f.path, Some(Provider::Merchant)).unwrap().unwrap().title,
+            "02. 子节二"
+        );
     }
 }
