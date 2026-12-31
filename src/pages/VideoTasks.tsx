@@ -15,6 +15,7 @@ interface VideoTaskSettings {
   speed: number;
   muted: boolean;
   crossSiteParallel: boolean;
+  autoPlaySlides: boolean;
   running: boolean;
 }
 
@@ -96,7 +97,7 @@ interface ImportSummary {
 }
 
 const EMPTY_DASHBOARD: VideoTaskDashboard = {
-  settings: { speed: 2, muted: true, crossSiteParallel: false, running: false },
+  settings: { speed: 2, muted: true, crossSiteParallel: false, autoPlaySlides: true, running: false },
   sources: [],
   topics: [],
   stats: { total: 0, completed: 0, pending: 0, paused: 0, skipped: 0, running: 0, manual: 0, attention: 0 },
@@ -605,6 +606,18 @@ export function VideoTasks() {
               />
               跨站并行（最多 2 路）
             </label>
+            <label
+              className="flex items-center gap-2 text-xs th-text-3 cursor-pointer"
+              title="开启时 PPT/文档课件也在纯后台静默学习，不自动弹出窗口；关闭则队列自动跳过 PPT/文档，仅播放视频"
+            >
+              <input
+                type="checkbox"
+                checked={dashboard.settings.autoPlaySlides}
+                onChange={(event) => updateSettings({ autoPlaySlides: event.target.checked })}
+                className="accent-indigo-500"
+              />
+              自动播放 PPT/文档
+            </label>
             {dashboard.settings.running && (dashboard.stats.running > 0 || dashboard.stats.pending > 0 || dashboard.stats.paused > 0) ? (
               <button
                 onClick={() => void runAction('pause', () => invoke('pause_video_queue'), '队列已暂停。')}
@@ -854,7 +867,7 @@ export function VideoTasks() {
                             : isSkipped
                             ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
                             : status.classes;
-                          const canProbeSubCourses = !isChild && topic.provider === 'merchant' && !isCollection && (item.isFolder || kindKey === 'video') && !noSubCoursesIds.has(item.id);
+                          const canProbeSubCourses = !isChild && topic.provider === 'merchant' && !isCollection && Boolean(item.isFolder) && !noSubCoursesIds.has(item.id);
                           const showLeadingToggle = isCollection || canProbeSubCourses;
                           const isExpandingThis = busyKey === 'expand-course-' + item.id;
                           const handleLeadingToggle = () => {

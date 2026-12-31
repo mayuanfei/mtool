@@ -2,6 +2,36 @@
 
 所有关键版本的更新历史都将记录于此文件中。
 
+## [1.4.12] - 2026-12-31
+
+### 🚀 新功能与体验优化 (Features & UX)
+
+- **新增「自动播放 PPT/文档」开关且默认全程纯后台静默运行**：
+  - `VideoTaskSettings` 新增 `auto_play_slides`（默认 `true`，兼容历史配置）；队列运行策略栏新增「自动播放 PPT/文档」开关。
+  - 开启时视频与 PPT/文档课件均在纯后台静默学习，**不再自动弹出窗口打扰工作**（仅手动点击【打开课件】时显示）；关闭时队列自动跳过 `slides` / `material` 类型并保留为「待播放」。
+- **YS 学堂无关键词 PPT/文档课件运行时自动识别纠偏**：
+  - 针对专题列表仅标 `[知识]` 且标题不含关键词的 PPT 课件，进入学习页满 3 秒确认无视频播放器且存在顶部 `学习进度`/`阅读进度` 时，自动上报 `kind_slides` 并纠偏为 `slides`（列表图标自动切换为橙黄色 PPT 课件）。
+  - 同步专题时保留已纠偏的 `slides` 类型，不再被远端 `[知识]` 列表冲回 `video`。
+- **拦截已结束/已过期培训专题导入**：
+  - `merchant_capture_script` 强化起止时间范围解析（兼容 `~`/`～`/`—`/`–`/`至`/`到`/`.` 等分隔符及多行排布），通过 `isExpired` 与 `endTimeText` 回传后端；导入新专题时直接拦截提示，同步已有专题时保留历史记录并提示已结束。
+- **隐藏普通单视频前置展开箭头**：
+  - `VideoTasks.tsx` 仅对 `isFolder` / `collection` 目录行显示前置 `>` 箭头，普通单视频不再显示多余下拉图标。
+
+### 🛠️ 核心修复 (Fixes)
+
+- **修复续播课程跳过点击导致 120 秒加载超时**：
+  - 新增 `should_stop_topic_clicker`，不再凭 `current_time > 0.0`（历史续播初始化值）提前退出 `spawn_topic_card_clicker`；仅在目标课程离开 `opening` 阶段（且 `slides`/`material` 已离开封面/专题锚点页）或切换为其他课程时停止重试。
+- **修复单课程同名标题与阶段容器定位点击失效**：
+  - 修复 `merchant_course_click_script` 中 `sectionScope.querySelectorAll("body *")` 永远返回空数组的问题；新增 `pickBestTitleEl` / `refineTargetEl` / `isStageContainer`，避开顶部同名专题大标题与阶段头部，无按钮无 `<a>` 时自动向内穿透点击标题叶子节点与 `.course-content-item`。
+- **修复短视频片段覆盖历史进度导致的假完播**：
+  - `handle_bridge_title` 禁止将视频 `duration` 缩小至历史已学秒数以下，`ended` 同时校验当前包与历史时长；看门狗 1 仅在 `playing` 且开播满 8 秒后生效。
+- **修复 PPT 封面页假上报导致点击器提前退出**：
+  - `bridge_script` 新增 `isMerchantLandingPage()`，停留在 `/study/omo/detail`、`/course/detail` 或含右侧目录面板的封面页时严禁启动 PPT 模拟计时或上报假 `timeupdate`。
+- **修复 PPT 百分比模式与模拟计时混算导致的进度跳变**：
+  - `bridge_script` 新增 `hasSeenDocPercent`，`handle_bridge_title` 严格隔离 `duration=100` 百分比模式与 `duration=600` 模拟停留模式，杜绝 `66s ÷ 100 = 66%` 及 `100% ↔ 30%` 跳变。
+- **修复 YS 学堂分页型 PPT 5 秒主动翻页卡死 `0%` 的缺陷**：
+  - 对 `provider === "merchant"` 的 PPT/文档课件关闭每 5 秒的键盘翻页、点「下一页」、画布点击与自动滚动，仅保留无害 `mousemove` 保活，让课件稳稳停在第一页正常累计进度。
+
 ## [1.4.11] - 2026-12-31
 
 ### 🛠️ 核心修复与体验优化 (Fixes & UX)

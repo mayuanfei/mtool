@@ -82,12 +82,18 @@ impl Provider {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoTaskSettings {
     speed: f64,
     muted: bool,
     cross_site_parallel: bool,
+    #[serde(default = "default_true")]
+    auto_play_slides: bool,
     running: bool,
 }
 
@@ -97,6 +103,7 @@ impl Default for VideoTaskSettings {
             speed: 2.0,
             muted: true,
             cross_site_parallel: false,
+            auto_play_slides: true,
             running: false,
         }
     }
@@ -116,7 +123,7 @@ struct PageCourseCapture {
     completed: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageTopicCapture {
     title: String,
@@ -124,6 +131,10 @@ struct PageTopicCapture {
     progress: f64,
     total_count: i64,
     completed_count: i64,
+    #[serde(default)]
+    is_expired: bool,
+    #[serde(default)]
+    end_time_text: String,
     courses: Vec<PageCourseCapture>,
 }
 
@@ -581,6 +592,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     currentCourseTitle: "",
     currentCourseKind: "",
     lastDocProgress: 0,
+    hasSeenDocPercent: false,
     targetResumeTime: 0,
     targetResumeProgress: 0,
     hasResumed: true,
@@ -1827,10 +1839,72 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
       }
     } else {
       // 1.2 若页面中未找到原生 video/audio 标签：
-      // 若当前课程为视频类型，跳过文档类伪造探测，平滑进入下方的 triggerPlayUI 自动寻找并点击【开始学习】/【立即学习】！
+      // 对 YS 学堂无关键词的 PPT/文档课件（专题列表仅标 [知识]），打开学习页满 3 秒确认无视频播放器且存在顶部学习进度条时，自动升级为 slides
       if (state.currentCourseKind === "video") {
-        // 视频课程跳过文档伪造，直达下方 triggerPlayUI
+        const detectMerchantSlidesReader = () => {
+          if (provider !== "merchant") return null;
+          if (Date.now() - state.pageLoadedAt < 3000) return null;
+          const href = String(window.location.href || "").toLowerCase();
+          if (!href.includes("/knowledge/study") && !href.includes("/course/study")) return null;
+          for (const doc of docs) {
+            try {
+              if (doc.querySelector(".prism-player, .xgplayer, .tcplayer, .vjs-tech, [class*='video-player'], [class*='videoPlayer'], .prism-big-play-btn, .vjs-big-play-button, .course-detail-right-wrapper")) {
+                return null;
+              }
+            } catch (_) {}
+          }
+          for (const doc of docs) {
+            try {
+              const labels = Array.from(doc.querySelectorAll("span, div, p, b, strong, label")).filter((el) => {
+                if (el.offsetWidth === 0 && el.offsetHeight === 0) return false;
+                const t = (el.innerText || el.textContent || "").trim();
+                return t.length > 0 && t.length <= 25 && /(?:学习进度|阅读进度)/.test(t);
+              });
+              for (const labelEl of labels) {
+                const selfMatch = String(labelEl.innerText || labelEl.textContent || "").match(/(\d+(?:\.\d+)?)%/);
+                if (selfMatch) {
+                  const val = parseFloat(selfMatch[1]);
+                  if (!isNaN(val) && val >= 0 && val <= 100) return val;
+                }
+                const parent = labelEl.parentElement;
+                if (parent) {
+                  const pt = (parent.innerText || parent.textContent || "").replace(/\s+/g, " ").trim();
+                  if (pt.length <= 160) {
+                    const pm = pt.match(/(?:学习进度|阅读进度)[^0-9%]{0,20}(\d+(?:\.\d+)?)%/i);
+                    if (pm) {
+                      const val = parseFloat(pm[1]);
+                      if (!isNaN(val) && val >= 0 && val <= 100) return val;
+                    }
+                  }
+                }
+              }
+            } catch (_) {}
+          }
+          return null;
+        };
+        const detectedDocProgress = detectMerchantSlidesReader();
+        if (detectedDocProgress !== null) {
+          state.currentCourseKind = "slides";
+          state.lastDocProgress = detectedDocProgress;
+          persistCourseState();
+          report("kind_slides", { currentTime: detectedDocProgress, duration: 100 });
+          return;
+        }
+        // 其余视频课程跳过文档伪造，直达下方 triggerPlayUI
       } else {
+
+      // YS 学堂的专题页/课程封面目录页绝不是 PPT 阅读器，停留在这些页面上严禁启动模拟计时或上报假 timeupdate，以免点击器误以为已进入课件而提前退出
+      const isMerchantLandingPage = () => {
+        if (provider !== "merchant") return false;
+        const href = String(window.location.href || "").toLowerCase();
+        if (href.includes("/study/omo/detail") || href.includes("/course/detail") || href.includes("studysubjectdetail")) {
+          return true;
+        }
+        return Boolean(document.querySelector(".course-detail-right-wrapper"));
+      };
+      if (isMerchantLandingPage()) {
+        return;
+      }
 
       // 优先探测页面上动态变化的学习进度（如 "学习进度: 68%"、进度条等）
       const parseProgressNum = (str) => {
@@ -2021,67 +2095,70 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
       if (!state.lastDocScrollAt || nowTs - state.lastDocScrollAt >= 5000) {
         state.lastDocScrollAt = nowTs;
         try {
-          // 2.1 PPT 幻灯片键盘翻页派发（向主文档、窗口及所有 iframe 派发 ArrowRight / PageDown）
-          docs.forEach((doc) => {
-            const sendKeyEvent = (target, key, code, keyCode) => {
-              try {
-                const init = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true };
-                target.dispatchEvent(new KeyboardEvent("keydown", init));
-                target.dispatchEvent(new KeyboardEvent("keyup", init));
-              } catch (_) {}
-            };
-            sendKeyEvent(doc, "ArrowRight", "ArrowRight", 39);
-            sendKeyEvent(doc, "PageDown", "PageDown", 34);
-            if (doc.defaultView) {
-              sendKeyEvent(doc.defaultView, "ArrowRight", "ArrowRight", 39);
-            }
+          // YS 学堂 PPT/文档课件停在第一页即会正常累计进度；每 5 秒强行翻页会把分页型 PPT 冲到最后一页反而卡死 0%
+          if (provider !== "merchant") {
+            // 2.1 PPT 幻灯片键盘翻页派发（向主文档、窗口及所有 iframe 派发 ArrowRight / PageDown）
+            docs.forEach((doc) => {
+              const sendKeyEvent = (target, key, code, keyCode) => {
+                try {
+                  const init = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true };
+                  target.dispatchEvent(new KeyboardEvent("keydown", init));
+                  target.dispatchEvent(new KeyboardEvent("keyup", init));
+                } catch (_) {}
+              };
+              sendKeyEvent(doc, "ArrowRight", "ArrowRight", 39);
+              sendKeyEvent(doc, "PageDown", "PageDown", 34);
+              if (doc.defaultView) {
+                sendKeyEvent(doc.defaultView, "ArrowRight", "ArrowRight", 39);
+              }
 
-            // 2.2 自动寻找并点击 PPT 课件的“下一页”按钮或右箭头
-            const nextBtns = Array.from(doc.querySelectorAll(
-              "button[title*='下一页'], [title*='下一页'], [aria-label*='下一页'], [title*='后一页'], [aria-label*='后一页'], [class*='btn-next'], [class*='page-next'], [class*='next-btn'], [class*='next-page'], [class*='page-turn-next'], [class*='arrow-right'], .anticon-right, .el-icon-arrow-right, svg[class*='right']"
-            ));
-            doc.querySelectorAll("button, span, div, a").forEach((el) => {
-              if (el.children && el.children.length > 1) return;
-              const t = (el.innerText || el.textContent || "").trim();
-              if (t === "下一页" || t === "下一页 >" || t === "下一页>") {
-                nextBtns.push(el);
+              // 2.2 自动寻找并点击 PPT 课件的“下一页”按钮或右箭头
+              const nextBtns = Array.from(doc.querySelectorAll(
+                "button[title*='下一页'], [title*='下一页'], [aria-label*='下一页'], [title*='后一页'], [aria-label*='后一页'], [class*='btn-next'], [class*='page-next'], [class*='next-btn'], [class*='next-page'], [class*='page-turn-next'], [class*='arrow-right'], .anticon-right, .el-icon-arrow-right, svg[class*='right']"
+              ));
+              doc.querySelectorAll("button, span, div, a").forEach((el) => {
+                if (el.children && el.children.length > 1) return;
+                const t = (el.innerText || el.textContent || "").trim();
+                if (t === "下一页" || t === "下一页 >" || t === "下一页>") {
+                  nextBtns.push(el);
+                }
+              });
+
+              for (const btn of nextBtns) {
+                if (btn && btn.offsetWidth > 0 && btn.offsetHeight > 0 && !btn.disabled && !String(btn.className || "").includes("disabled")) {
+                  try {
+                    btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+                    btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+                    btn.click();
+                    break;
+                  } catch (_) {}
+                }
+              }
+
+              // 2.3 尝试点击课件右侧区域（很多 HTML5 幻灯片点击右半边翻页）
+              const slideArea = doc.querySelector(".slide, [class*='slide-container'], [class*='reader-container'], [class*='ppt-container'], [class*='doc-container'], canvas");
+              if (slideArea && slideArea.offsetWidth > 200 && slideArea.offsetHeight > 200) {
+                try {
+                  const rect = slideArea.getBoundingClientRect();
+                  const clickX = rect.left + rect.width * 0.85;
+                  const clickY = rect.top + rect.height * 0.5;
+                  slideArea.dispatchEvent(new MouseEvent("click", { clientX: clickX, clientY: clickY, bubbles: true }));
+                } catch (_) {}
               }
             });
 
-            for (const btn of nextBtns) {
-              if (btn && btn.offsetWidth > 0 && btn.offsetHeight > 0 && !btn.disabled && !String(btn.className || "").includes("disabled")) {
-                try {
-                  btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-                  btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-                  btn.click();
-                  break;
-                } catch (_) {}
+            // 2.4 多层容器平滑滚动保活
+            const scrollable = Array.from(document.querySelectorAll("body, div, section, main, article")).find((el) => {
+              return el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 200;
+            }) || window;
+            if (scrollable === window) {
+              window.scrollBy({ top: 35, behavior: "smooth" });
+              if (window.innerHeight + window.scrollY >= (document.body.scrollHeight || 1000) - 50) {
+                window.scrollTo({ top: 0, behavior: "smooth" });
               }
+            } else {
+              scrollable.scrollTop = (scrollable.scrollTop + 35) % Math.max(1, scrollable.scrollHeight - scrollable.clientHeight);
             }
-
-            // 2.3 尝试点击课件右侧区域（很多 HTML5 幻灯片点击右半边翻页）
-            const slideArea = doc.querySelector(".slide, [class*='slide-container'], [class*='reader-container'], [class*='ppt-container'], [class*='doc-container'], canvas");
-            if (slideArea && slideArea.offsetWidth > 200 && slideArea.offsetHeight > 200) {
-              try {
-                const rect = slideArea.getBoundingClientRect();
-                const clickX = rect.left + rect.width * 0.85;
-                const clickY = rect.top + rect.height * 0.5;
-                slideArea.dispatchEvent(new MouseEvent("click", { clientX: clickX, clientY: clickY, bubbles: true }));
-              } catch (_) {}
-            }
-          });
-
-          // 2.4 多层容器平滑滚动与鼠标移动保活
-          const scrollable = Array.from(document.querySelectorAll("body, div, section, main, article")).find((el) => {
-            return el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 200;
-          }) || window;
-          if (scrollable === window) {
-            window.scrollBy({ top: 35, behavior: "smooth" });
-            if (window.innerHeight + window.scrollY >= (document.body.scrollHeight || 1000) - 50) {
-              window.scrollTo({ top: 0, behavior: "smooth" });
-            }
-          } else {
-            scrollable.scrollTop = (scrollable.scrollTop + 35) % Math.max(1, scrollable.scrollHeight - scrollable.clientHeight);
           }
           document.dispatchEvent(new MouseEvent("mousemove", { clientX: 120, clientY: 120, bubbles: true }));
         } catch (_) {}
@@ -2092,6 +2169,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
 
       if (docProgress !== null) {
         // 发现明确的页面进度（例如 "学习进度: 18%"、"42%" 等）
+        state.hasSeenDocPercent = true;
         let currentP = docProgress;
         if (state.lastDocProgress && docProgress < state.lastDocProgress - 15) {
           // 进度出现断崖式下降（例如上一门 100% 切换到新课程 52%），说明已平滑切换到新课程，立即重置并采纳新进度！
@@ -2106,6 +2184,14 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
         // 仅当进度达到 100% 或弹出完成模态对话框时，才上报完播；
         // 刚打开页面不足 10 秒时绝不盲目上报完播，避免读取到上一门课程未刷新的旧残留进度！
         if (staySeconds >= 10 && (currentP >= 100 || hasVisibleCompletionModal())) {
+          report("ended", { currentTime: 100, duration: 100 });
+          return;
+        }
+      } else if (state.hasSeenDocPercent) {
+        // 一旦进入真实百分比模式，即使某帧未读到进度标签，也绝不再退回 600s 模拟停留秒数，避免分母在 100/600 之间反复横跳
+        const keptP = Math.max(0, Math.min(100, Number(state.lastDocProgress) || 0));
+        report("timeupdate", { currentTime: keptP, duration: 100 });
+        if (staySeconds >= 10 && (keptP >= 100 || hasVisibleCompletionModal())) {
           report("ended", { currentTime: 100, duration: 100 });
           return;
         }
@@ -2189,6 +2275,7 @@ fn bridge_script(provider: Provider, speed: f64, muted: bool) -> String {
     state.currentCourseTitle = cleanTitle;
     if (cleanKind) state.currentCourseKind = cleanKind;
     state.lastDocProgress = 0;
+    state.hasSeenDocPercent = false;
     state.pageLoadedAt = Date.now();
     state.completedSubLessons = [];
     state.lastSubLessonKey = "";
@@ -2844,6 +2931,52 @@ fn merchant_course_click_script(title: &str, section_title: &str, locator: &str)
             }}
           }};
 
+          const isElVisible = (el) => {{
+            if (!el) return false;
+            if (el.offsetWidth > 0 || el.offsetHeight > 0) return true;
+            return el.getClientRects ? el.getClientRects().length > 0 : false;
+          }};
+
+          const isStageContainer = (el) => {{
+            if (!el || !el.querySelector) return false;
+            return Boolean(
+              el.matches(".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header']") ||
+              el.querySelector(".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header']")
+            );
+          }};
+
+          const pickBestTitleEl = (root) => {{
+            if (!root || !root.querySelectorAll) return null;
+            const candidates = Array.from(root.querySelectorAll("*")).filter((el) => {{
+              if (!isElVisible(el)) return false;
+              if (el.closest && el.closest("header, nav, .ant-tabs-nav")) return false;
+              if (el.matches && el.matches(".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header']")) return false;
+              if (el.closest && el.closest(".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header']")) return false;
+              const nt = norm(el.innerText);
+              if (!nt) return false;
+              return nt === normTargetTitle || matchesTarget(el.innerText);
+            }});
+            if (candidates.length === 0) return null;
+            const exact = candidates.filter((el) => norm(el.innerText) === normTargetTitle);
+            const pool = exact.length > 0 ? exact : candidates;
+            // 优先选最内层（叶子）匹配元素，避免选中包含阶段头和多个子节点的外层容器
+            const leaves = pool.filter((el) => !pool.some((other) => other !== el && el.contains(other)));
+            const list = leaves.length > 0 ? leaves : pool;
+            list.sort((a, b) => norm(a.innerText).length - norm(b.innerText).length);
+            return list[0];
+          }};
+
+          const refineTargetEl = (el) => {{
+            if (!el || !isElVisible(el)) return null;
+            const innerTitle = pickBestTitleEl(el);
+            if (innerTitle) return innerTitle;
+            if (isStageContainer(el)) {{
+              const innerItem = el.querySelector(".course-content-item, [class*='content-item'], [class*='lesson']");
+              if (innerItem && isElVisible(innerItem)) return innerItem;
+            }}
+            return el;
+          }};
+
           const stageHeaders = Array.from(document.querySelectorAll(
             ".course-stage-caption, [class*='stage-caption'], .ant-collapse-header, [class*='collapse-header'], [class*='collapse-item__header'], [class*='chapter-header'], [class*='chapter_header'], [role='tab']"
           ));
@@ -2866,21 +2999,24 @@ fn merchant_course_click_script(title: &str, section_title: &str, locator: &str)
                 if (sib) sectionScope = sib;
               }}
               if (sectionScope) {{
-                const inScopeLocator = targetLocator ? sectionScope.querySelector(targetLocator) : null;
-                const inScopeAll = Array.from(sectionScope.querySelectorAll("body *"));
-                const inScopeByTitle = inScopeAll.find((el) => norm(el.innerText) === normTargetTitle) ||
-                  inScopeAll.find((el) => matchesTarget(el.innerText));
-                target = inScopeLocator || inScopeByTitle;
+                const inScopeLocator = targetLocator ? refineTargetEl(sectionScope.querySelector(targetLocator)) : null;
+                const inScopeByTitle = pickBestTitleEl(sectionScope);
+                target = inScopeByTitle || inScopeLocator;
               }}
             }}
           }}
 
           const findTarget = () => {{
-            const byLocator = targetLocator ? document.querySelector(targetLocator) : null;
-            const all = Array.from(document.querySelectorAll("body *"));
-            const byTitle = all.find((el) => norm(el.innerText) === normTargetTitle) ||
-              all.find((el) => matchesTarget(el.innerText));
-            return byLocator || byTitle;
+            // 优先在激活的 Tab 面板内按标题精确定位，避免单课程专题误命中顶部同名的专题大标题
+            const activePanes = Array.from(document.querySelectorAll(".ant-tabs-tabpane-active, [role='tabpanel'], [id*='panel-']")).filter(isElVisible);
+            for (const pane of activePanes) {{
+              const inPaneTitle = pickBestTitleEl(pane);
+              if (inPaneTitle) return inPaneTitle;
+            }}
+            const byLocatorRaw = targetLocator ? document.querySelector(targetLocator) : null;
+            const byLocator = refineTargetEl(byLocatorRaw);
+            if (byLocator) return byLocator;
+            return pickBestTitleEl(document.body);
           }};
 
           if (!target) {{
@@ -2904,9 +3040,10 @@ fn merchant_course_click_script(title: &str, section_title: &str, locator: &str)
           }}
           if (!target) return;
 
-          // 递归找到整张小节卡片容器
+          // 递归找到整张小节卡片容器（禁止越级命中包含阶段头部的外层大容器）
           let card = target;
           for (let current = target, depth = 0; current && current !== document.body && depth < 8; current = current.parentElement, depth++) {{
+            if (isStageContainer(current)) break;
             if (current.matches("a[href], [class*='card'], [class*='item'], [class*='course'], [class*='list-item'], [class*='row'], tr, li")) {{
               card = current;
               break;
@@ -2962,13 +3099,27 @@ fn merchant_course_click_script(title: &str, section_title: &str, locator: &str)
             }}
           }};
 
-          triggerClick(clickTarget);
-          if (target && target !== clickTarget) triggerClick(target);
-          if (card && card !== clickTarget && card !== target) triggerClick(card);
-          // 向上依次触发各级父元素以穿透各类 React/Vue 绑定的事件委托
+          const clickedSet = new Set();
+          const clickOnce = (el) => {{
+            if (!el || clickedSet.has(el)) return;
+            clickedSet.add(el);
+            triggerClick(el);
+          }};
+
+          if (!actionBtn && !anchor) {{
+            const innerTitle = pickBestTitleEl(card);
+            const innerContentItem = card.querySelector ? card.querySelector(".course-content-item, [class*='content-item'], [class*='lesson']") : null;
+            clickOnce(innerTitle);
+            clickOnce(innerContentItem);
+          }}
+          clickOnce(clickTarget);
+          clickOnce(target);
+          clickOnce(card);
+          // 向上依次触发各级父元素以穿透各类 React/Vue 绑定的事件委托（跳过阶段头部容器避免误折叠）
           let p = target ? target.parentElement : null;
           for (let d = 0; p && p !== document.body && d < 3; d++, p = p.parentElement) {{
-            if (p !== card && p !== clickTarget) triggerClick(p);
+            if (isStageContainer(p)) break;
+            clickOnce(p);
           }}
 
           // 等待弹窗或主界面渲染，自动触发【开始考试】/【进入考试】/【参加考试】
@@ -4480,12 +4631,46 @@ fn merchant_capture_script(request_id: &str) -> String {
     });
 
     const bodyText = clean(document.body.innerText);
-    const expiredMatch = bodyText.match(/起止时间\s*[:：]?\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}.*?[~至到-]\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{1,2}(?::\d{1,2})?)?)/);
+    // 兼容半角/全角分隔符（~ ～ 至 到 - – — −）与多行排布，直接提取“起止时间/有效时间/培训时间”后的结束日期
+    const parseLocalDateTs = (dateStr) => {
+      const m = String(dateStr || "").match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+      if (!m) return NaN;
+      const year = Number(m[1]);
+      const month = Number(m[2]) - 1;
+      const day = Number(m[3]);
+      const hour = m[4] !== undefined ? Number(m[4]) : 23;
+      const minute = m[5] !== undefined ? Number(m[5]) : 59;
+      const second = m[6] !== undefined ? Number(m[6]) : 59;
+      return new Date(year, month, day, hour, minute, second).getTime();
+    };
+    const rangeBlocks = bodyText.match(/(?:起止时间|有效时间|培训时间|活动时间)[^]{0,120}/g) || [];
+    let endTimeText = "";
     let isTopicExpired = false;
-    if (expiredMatch) {
-      const endTs = new Date(expiredMatch[1].replace(/-/g, "/")).getTime();
-      if (endTs && !isNaN(endTs) && endTs < Date.now()) {
-        isTopicExpired = true;
+    for (const block of rangeBlocks) {
+      const dates = block.match(/\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{1,2}(?::\d{1,2})?)?/g) || [];
+      if (dates.length >= 2) {
+        const candidateEnd = String(dates[dates.length - 1] || "").trim();
+        const endTs = parseLocalDateTs(candidateEnd);
+        if (endTs && !isNaN(endTs)) {
+          endTimeText = candidateEnd;
+          if (endTs < Date.now()) {
+            isTopicExpired = true;
+          }
+          break;
+        }
+      }
+    }
+    if (!isTopicExpired) {
+      const expiredMatch = bodyText.match(/(?:起止时间|有效时间|培训时间|活动时间)\s*[:：]?\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}.*?[~～至到\-–—−]\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{1,2}(?::\d{1,2})?)?)/);
+      if (expiredMatch) {
+        const candidateEnd = String(expiredMatch[1] || "").trim();
+        const endTs = parseLocalDateTs(candidateEnd);
+        if (endTs && !isNaN(endTs)) {
+          endTimeText = candidateEnd;
+          if (endTs < Date.now()) {
+            isTopicExpired = true;
+          }
+        }
       }
     }
     if (/(计划已结束|培训已结束|活动已结束|学习已结束|项目已结束)/.test(bodyText)) {
@@ -4533,6 +4718,8 @@ fn merchant_capture_script(request_id: &str) -> String {
       progress: topicProgressMatch ? Number(topicProgressMatch[1]) : (totalCount ? (completedCount / totalCount * 100) : 0),
       totalCount,
       completedCount,
+      isExpired: isTopicExpired,
+      endTimeText,
       courses
     };
     const bytes = new TextEncoder().encode(JSON.stringify(payload));
@@ -4978,11 +5165,40 @@ fn handle_bridge_title(
                     active.duration = 0.0;
                     return true;
                 }
+                if event == "kind_slides" {
+                    // 运行时识别到无关键词的 YS 学堂 PPT/文档阅读器，自动将 video 纠偏为 slides 并接管进度追踪
+                    if active.kind == "video" {
+                        let ts = now();
+                        let p = current_time.clamp(0.0, 100.0);
+                        active.kind = "slides".to_string();
+                        active.duration = 100.0;
+                        active.current_time = p;
+                        active.last_advanced_time = p;
+                        active.last_progress_at = ts;
+                        active.phase = "playing".to_string();
+                        active.phase_since = ts;
+                    }
+                    return true;
+                }
                 // 校验伪造包：视频课程绝不接受来自文档探测的 100|100 伪造包
                 let is_fake_doc_packet_for_video = active.kind == "video" && ((current_time == 100.0 && duration == 100.0) || (active.duration > 120.0 && duration <= 100.0));
                 // 刚打开课程或刚切小节不到 8 秒内收到的 ended 视为残留噪点，先丢弃以免污染当前进度与时长
                 if event == "ended" && (now() - active.started_at < 8 || is_fake_doc_packet_for_video) {
                     return true;
+                }
+                // 文档/PPT 课件严格隔离百分比模式（duration=100）与模拟计时模式（duration=600），杜绝 66s/100 混算或 100↔600 跳变
+                if is_material_kind(&active.kind) {
+                    if (active.duration - 100.0).abs() < 0.01 && (duration - 100.0).abs() > 0.01 && duration > 0.0 {
+                        if event != "ended" {
+                            return true;
+                        }
+                    } else if (duration - 100.0).abs() < 0.01 && (active.duration - 100.0).abs() > 0.01 {
+                        let p = current_time.clamp(0.0, 100.0);
+                        active.duration = 100.0;
+                        active.current_time = p;
+                        active.last_advanced_time = p;
+                        active.last_progress_at = now();
+                    }
                 }
                 if current_time > active.last_advanced_time + 0.1 && !is_fake_doc_packet_for_video {
                     active.last_advanced_time = current_time;
@@ -4993,13 +5209,28 @@ fn handle_bridge_title(
                     if current_time > 0.0 && current_time >= active.current_time {
                         active.current_time = current_time;
                     }
-                    if duration > 0.0 {
+                    // 防止较短的片段/预告/异常媒体把 active.duration 缩小到历史已学秒数以下，导致进度瞬间饱和误完播
+                    let is_suspicious_shrink = active.kind == "video"
+                        && active.current_time > 0.0
+                        && duration > 0.0
+                        && duration < active.current_time
+                        && current_time < active.current_time * 0.9;
+                    if duration > 0.0 && !is_suspicious_shrink {
                         active.duration = duration;
                     }
                 }
                 if event == "ended" {
                     // 防早退：如果视频时长大于 30 秒且当前播放时间小于时长的 80%，拒绝将其转入 ended 完播
-                    if active.duration > 30.0 && active.current_time < active.duration * 0.8 {
+                    let packet_premature = active.kind == "video"
+                        && duration > 30.0
+                        && current_time < duration * 0.8;
+                    let active_premature = active.duration > 30.0
+                        && active.current_time < active.duration * 0.8;
+                    let clip_too_short_for_history = active.kind == "video"
+                        && active.current_time > 30.0
+                        && duration > 0.0
+                        && duration < active.current_time * 0.9;
+                    if packet_premature || active_premature || clip_too_short_for_history {
                         return true;
                     }
                     if active.phase != "ended" {
@@ -5709,7 +5940,11 @@ fn import_capture(
                    url=CASE WHEN excluded.url != '' THEN excluded.url ELSE video_courses.url END,
                    locator=excluded.locator,
                    section_title=excluded.section_title,
-                   kind=CASE WHEN video_courses.kind='collection' THEN 'collection' ELSE excluded.kind END,
+                   kind=CASE
+                     WHEN video_courses.kind='collection' THEN 'collection'
+                     WHEN video_courses.kind='slides' AND excluded.kind='video' THEN 'slides'
+                     ELSE excluded.kind
+                   END,
                    is_folder=CASE
                      WHEN video_courses.kind='collection' THEN 1
                      WHEN excluded.is_folder=1 THEN 1
@@ -5902,6 +6137,29 @@ fn topic_click_delays(already_at_topic: bool) -> Vec<u64> {
     }
 }
 
+// 仅当目标课程已离开 opening 阶段（或已切换为其他课程）时才停止专题卡片点击重试；
+// 不可依据 current_time > 0.0 判断，因为续播课程在 opening 阶段就已被初始化为历史进度时间；
+// 对于 slides/material 课件，若仍停留在专题页/课程封面页上，即使误收到 playing 状态也要继续点击进入真实阅读页。
+fn should_stop_topic_clicker(
+    active: Option<&ActiveCourse>,
+    click_course_id: &str,
+    still_on_anchor: bool,
+) -> bool {
+    match active {
+        Some(a) if a.course_id == click_course_id => {
+            if a.phase == "opening" {
+                return false;
+            }
+            if is_material_kind(&a.kind) && a.phase == "playing" && still_on_anchor {
+                return false;
+            }
+            true
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
 fn spawn_topic_card_clicker(
     click_window: tauri::WebviewWindow,
     click_state: VideoTaskState,
@@ -5919,19 +6177,27 @@ fn spawn_topic_card_clicker(
             if !navigation_token_matches(&click_state, click_provider, token, !auto_play) {
                 break;
             }
+            let cur = click_window.url().ok();
+            let still_on_anchor = cur
+                .as_ref()
+                .is_some_and(|c| is_same_page_url(c.as_str(), &topic_url));
             if auto_play {
-                let is_active_playing = click_state
+                let should_stop = click_state
                     .runtime
                     .lock()
                     .ok()
-                    .and_then(|r| r.active.get(click_provider.key()).cloned())
-                    .map(|a| a.phase == "playing" || a.current_time > 0.0)
+                    .map(|r| {
+                        should_stop_topic_clicker(
+                            r.active.get(click_provider.key()),
+                            &click_course_id,
+                            still_on_anchor,
+                        )
+                    })
                     .unwrap_or(false);
-                if is_active_playing {
+                if should_stop {
                     break;
                 }
             }
-            let cur = click_window.url().ok();
             if cur.as_ref().is_some_and(|c| {
                 !is_same_page_url(c.as_str(), &topic_url) && provider_accepts_url(click_provider, c)
             }) {
@@ -5995,7 +6261,7 @@ async fn open_course(
     } else {
         ensure_browser_window(app, state, course.provider, true).await?
     };
-    sync_player_window_visibility(&window, state, course.provider, &course.kind, auto_play);
+    sync_player_window_visibility(&window, state, course.provider, auto_play);
     let token = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
     {
         let mut runtime = state.runtime.lock().unwrap_or_else(|error| error.into_inner());
@@ -6084,9 +6350,18 @@ fn remember_queue_topic(conn: &Connection, course: &CourseRecord) -> Result<(), 
 }
 
 // 预览与实际调度共用只读查询；仅真正开始课程时更新专题位置。
+#[cfg(test)]
 fn next_pending(
     path: &PathBuf,
     provider: Option<Provider>,
+) -> Result<Option<CourseRecord>, String> {
+    next_pending_with_mode(path, provider, true)
+}
+
+fn next_pending_with_mode(
+    path: &PathBuf,
+    provider: Option<Provider>,
+    include_slides: bool,
 ) -> Result<Option<CourseRecord>, String> {
     let conn = Connection::open(path).map_err(|error| error.to_string())?;
     let id: Option<String> = conn
@@ -6096,7 +6371,8 @@ fn next_pending(
          LEFT JOIN video_courses p ON p.id=c.parent_id
          LEFT JOIN video_queue_lanes lane ON lane.provider=COALESCE(?1, 'all')
          LEFT JOIN video_queue_lanes platform ON platform.provider=c.provider
-         WHERE c.status IN ('pending','paused') AND c.kind IN ('video','slides','material')
+         WHERE c.status IN ('pending','paused')
+           AND ((?2 = 1 AND c.kind IN ('video','slides','material')) OR (?2 = 0 AND c.kind = 'video'))
            AND (?1 IS NULL OR c.provider=?1) AND platform.blocked_reason IS NULL
          ORDER BY CASE WHEN c.topic_id=lane.topic_id THEN 0 ELSE 1 END,
                   CASE WHEN c.status='paused' THEN 0 ELSE 1 END,
@@ -6106,7 +6382,7 @@ fn next_pending(
                   c.sort_order,
                   c.title,
                   c.id LIMIT 1",
-            params![provider.map(Provider::key)],
+            params![provider.map(Provider::key), if include_slides { 1 } else { 0 }],
             |row| row.get(0),
         )
         .optional()
@@ -6119,12 +6395,11 @@ fn is_material_kind(kind: &str) -> bool {
     kind == "slides" || kind == "material"
 }
 
-// 同步播放窗口可见性：文档/PPT 课件自动置为可见但不抢焦点，切回视频时收回托管窗口
+// 同步播放窗口可见性：自动播放全程纯后台静默不弹窗（含 PPT/文档课件）；用户手动打开窗口时解除托管
 fn sync_player_window_visibility(
     window: &tauri::WebviewWindow,
     state: &VideoTaskState,
     provider: Provider,
-    kind: &str,
     auto_play: bool,
 ) {
     if !auto_play {
@@ -6135,20 +6410,6 @@ fn sync_player_window_visibility(
             .unwrap_or_else(|error| error.into_inner())
             .auto_shown_players
             .remove(provider.key());
-        return;
-    }
-    if is_material_kind(kind) {
-        if !window.is_visible().unwrap_or(false) {
-            state
-                .runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .auto_shown_players
-                .insert(provider.key().to_string());
-        }
-        // 仅显示窗口并取消最小化，避免调用 set_focus 抢占用户当前焦点
-        let _ = window.unminimize();
-        let _ = window.show();
         return;
     }
     let should_hide = state
@@ -6290,7 +6551,12 @@ async fn start_one(
     state: &VideoTaskState,
     provider: Option<Provider>,
 ) -> Result<bool, String> {
-    let Some(course) = next_pending(state.db_path.as_ref(), provider)? else {
+    let auto_play_slides = state
+        .settings
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .auto_play_slides;
+    let Some(course) = next_pending_with_mode(state.db_path.as_ref(), provider, auto_play_slides)? else {
         return Ok(false);
     };
     // open_course 会按需创建播放窗口；首次启动也必须继续打开课程并登记为 opening。
@@ -6550,7 +6816,7 @@ pub async fn get_video_task_dashboard(
         vec![None]
     };
     for p in providers_to_check {
-        if let Some(course) = next_pending(state.db_path.as_ref(), p)? {
+        if let Some(course) = next_pending_with_mode(state.db_path.as_ref(), p, settings.auto_play_slides)? {
             let topic_title: String = conn
                 .query_row(
                     "SELECT title FROM video_topics WHERE id=?1",
@@ -6630,6 +6896,22 @@ pub async fn open_video_learning_site(
     Ok(())
 }
 
+fn format_expired_topic_error(capture: &PageTopicCapture, is_sync: bool) -> Option<String> {
+    if !capture.is_expired {
+        return None;
+    }
+    let end_detail = if !capture.end_time_text.trim().is_empty() {
+        format!("（截止时间 {}）", capture.end_time_text.trim())
+    } else {
+        String::new()
+    };
+    if is_sync {
+        Some(format!("该培训计划已结束{end_detail}，已保留历史记录"))
+    } else {
+        Some(format!("该培训计划已结束{end_detail}，无法学习，已跳过导入"))
+    }
+}
+
 #[tauri::command]
 pub async fn import_current_video_topic(
     app: AppHandle,
@@ -6638,6 +6920,16 @@ pub async fn import_current_video_topic(
 ) -> Result<ImportSummary, String> {
     let provider = Provider::parse(&provider)?;
     let capture = capture_current(&app, state.inner(), provider).await?;
+    eprintln!(
+        "[mtool video task] import capture '{}' expired={} end='{}' courses={}",
+        capture.title,
+        capture.is_expired,
+        capture.end_time_text,
+        capture.courses.len()
+    );
+    if let Some(reason) = format_expired_topic_error(&capture, false) {
+        return Err(reason);
+    }
     let summary = {
         let _guard = state.queue_tick.lock().await;
         import_capture(state.inner(), provider, capture)?
@@ -6674,6 +6966,9 @@ pub async fn sync_video_topic(
         .map_err(|error| error.to_string())?;
     tokio::time::sleep(Duration::from_millis(2200)).await;
     let capture = capture_current(&app, state.inner(), provider).await?;
+    if let Some(reason) = format_expired_topic_error(&capture, true) {
+        return Err(reason);
+    }
     let summary = {
         let _guard = state.queue_tick.lock().await;
         import_capture(state.inner(), provider, capture)?
@@ -6981,6 +7276,27 @@ pub async fn tick_video_queue(
             }
             if active.phase == "playing" && active.duration > 0.0 {
                 if let Ok(conn) = Connection::open(state.db_path.as_ref()) {
+                    // 纠偏课程类型为 slides：关闭 PPT 自动学习时立即跳过；开启时纯后台静默继续学习，不自动弹出窗口
+                    if active.kind == "slides" {
+                        let _ = conn.execute(
+                            "UPDATE video_courses SET kind='slides',updated_at=?2 WHERE id=?1 AND kind='video'",
+                            params![active.course_id, now()],
+                        );
+                        if !settings.auto_play_slides {
+                            let _ = conn.execute(
+                                "UPDATE video_courses SET status='pending',last_error=NULL,updated_at=?2 WHERE id=?1 AND status IN ('opening','playing','verifying')",
+                                params![active.course_id, now()],
+                            );
+                            pause_player(&app, state.inner(), active.provider);
+                            state
+                                .runtime
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .active
+                                .remove(active.provider.key());
+                            continue;
+                        }
+                    }
                     let _ = conn.execute(
                         "UPDATE video_courses SET progress=CASE WHEN ?2 > progress THEN ?2 ELSE progress END,duration_seconds=CASE WHEN duration_seconds > 0 THEN duration_seconds ELSE ?3 END,updated_at=?4 WHERE id=?1",
                         params![active.course_id, progress, active.duration as i64, now()],
@@ -7019,9 +7335,11 @@ pub async fn tick_video_queue(
                 continue;
             }
 
-            // 看门狗 1：高进度饱和完播检测（进度 >= 98.5% 或距离结束不足 1.5 秒，且停滞超过 4 秒）
+            // 看门狗 1：高进度饱和完播检测（仅在 playing 且开播满 8 秒后生效，进度 >= 98.5% 或距结束不足 1.5 秒且停滞 >= 4 秒）
             // 很多平台播放器在最后一秒自动 pause 而不触发 ended 事件，看门狗在此主动将其转入 ended 完播
-            let is_saturated = active.duration > 5.0
+            let is_saturated = active.phase == "playing"
+                && now() - active.started_at >= 8
+                && active.duration > 5.0
                 && (active.current_time >= active.duration - 1.5 || progress >= 98.5);
             let stall_duration = now() - active.last_progress_at;
             if is_saturated && stall_duration >= 4 {
@@ -7206,7 +7524,7 @@ pub async fn tick_video_queue(
             hide_auto_shown_player(&app, state.inner(), provider);
         }
     }
-    if active_count == 0 && !any_started && next_pending(state.db_path.as_ref(), None)?.is_none() {
+    if active_count == 0 && !any_started && next_pending_with_mode(state.db_path.as_ref(), None, settings.auto_play_slides)?.is_none() {
         let mut settings = state
             .settings
             .lock()
@@ -8088,6 +8406,8 @@ mod tests {
                 progress: 33.3,
                 total_count: 3,
                 completed_count: 1,
+                is_expired: false,
+                end_time_text: String::new(),
                 courses: vec![
                     course("video", "视频课程", "video", false),
                     course("exam", "课程考试", "exam", false),
@@ -8164,6 +8484,8 @@ mod tests {
                 progress: 40.0,
                 total_count: 1,
                 completed_count: 0,
+                is_expired: false,
+                end_time_text: String::new(),
                 courses: vec![
                     course("doc1", "03. 协议批量分发功能手册", "material", false),
                 ],
@@ -8380,6 +8702,8 @@ mod tests {
             progress: 0.0,
             total_count: 3,
             completed_count: 0,
+            is_expired: false,
+            end_time_text: String::new(),
             courses: vec![
                 PageCourseCapture {
                     external_id: "rpa-offline".into(),
@@ -8466,6 +8790,8 @@ mod tests {
             progress: 100.0,
             total_count: 6,
             completed_count: 6,
+            is_expired: false,
+            end_time_text: String::new(),
             courses: vec![
                 PageCourseCapture {
                     external_id: "sec-1".into(),
@@ -8954,6 +9280,8 @@ mod tests {
             progress: 0.0,
             total_count: 3,
             completed_count: 0,
+            is_expired: false,
+            end_time_text: String::new(),
             courses: ["one", "two", "three"]
                 .iter()
                 .map(|id| PageCourseCapture {
@@ -9003,6 +9331,8 @@ mod tests {
             progress: 20.22,
             total_count: 12,
             completed_count: 3,
+            is_expired: false,
+            end_time_text: String::new(),
             courses: progress_values.iter().enumerate().map(|(index, progress)| PageCourseCapture {
                 external_id: format!("lesson-{index}"),
                 title: format!("课程 {}", index + 1),
@@ -9048,6 +9378,8 @@ mod tests {
             progress: 15.0,
             total_count: 2,
             completed_count: 0,
+            is_expired: false,
+            end_time_text: String::new(),
             courses: vec![
                 PageCourseCapture {
                     external_id: "c1".into(),
@@ -9116,6 +9448,8 @@ mod tests {
             progress: 0.0,
             total_count: 2,
             completed_count: 0,
+            is_expired: false,
+            end_time_text: String::new(),
             courses: ["survey", "offline"].into_iter().map(|kind| PageCourseCapture {
                 external_id: kind.into(), title: kind.into(), url: String::new(),
                 locator: String::new(), section_title: String::new(), kind: kind.into(),
@@ -9602,6 +9936,161 @@ mod tests {
         assert!(script.contains("matchedHeader"));
         assert!(script.contains("sectionScope"));
         assert!(script.contains("expandHeader"));
+        assert!(script.contains("pickBestTitleEl"));
+        assert!(script.contains("refineTargetEl"));
+        assert!(!script.contains("sectionScope.querySelectorAll(\"body *\")"));
+    }
+
+    #[test]
+    fn topic_clicker_does_not_abort_for_opening_course_with_resume_progress() {
+        let opening_resumed = ActiveCourse {
+            course_id: "c1".into(),
+            topic_id: "t1".into(),
+            provider: Provider::Merchant,
+            kind: "video".into(),
+            course_title: "银杏群英汇（第1期）0209".into(),
+            started_at: 100,
+            phase: "opening".into(),
+            phase_since: 100,
+            last_media_at: 100,
+            last_progress_at: 100,
+            last_advanced_time: 713.86,
+            current_time: 713.86,
+            duration: 960.0,
+        };
+        assert!(!should_stop_topic_clicker(Some(&opening_resumed), "c1", true));
+        assert!(should_stop_topic_clicker(Some(&opening_resumed), "other", true));
+        assert!(!should_stop_topic_clicker(None, "c1", true));
+
+        let mut playing = opening_resumed.clone();
+        playing.phase = "playing".into();
+        assert!(should_stop_topic_clicker(Some(&playing), "c1", true));
+
+        // slides 课件仍停留在封面/专题页时，即使误收到 playing 状态也必须继续点击进入真实阅读页
+        let mut slides_playing = playing.clone();
+        slides_playing.kind = "slides".into();
+        assert!(!should_stop_topic_clicker(Some(&slides_playing), "c1", true));
+        assert!(should_stop_topic_clicker(Some(&slides_playing), "c1", false));
+
+        let js = bridge_script(Provider::Merchant, 2.0, true);
+        assert!(js.contains("isMerchantLandingPage"));
+        assert!(js.contains("/course/detail"));
+    }
+
+    #[test]
+    fn shorter_video_duration_never_causes_fake_completion() {
+        let captures = Arc::new(Mutex::new(CaptureExchange::default()));
+        let runtime = Arc::new(Mutex::new(RuntimeState::default()));
+        let started = now() - 20;
+        runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+            .insert(
+                "merchant".to_string(),
+                ActiveCourse {
+                    course_id: "c-0209".to_string(),
+                    topic_id: "t-364644".to_string(),
+                    provider: Provider::Merchant,
+                    kind: "video".to_string(),
+                    course_title: "银杏群英汇（第1期）0209".to_string(),
+                    started_at: started,
+                    phase: "playing".to_string(),
+                    phase_since: started,
+                    last_media_at: started,
+                    last_progress_at: started,
+                    last_advanced_time: 713.86,
+                    current_time: 713.86,
+                    duration: 960.0,
+                },
+            );
+
+        // 模拟收到较短片段/预告的 timeupdate（时长 500s < 历史秒数 713.86s）
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|timeupdate|2.0|500.0",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        {
+            let state = runtime.lock().unwrap_or_else(|error| error.into_inner());
+            let active = state.active.get("merchant").unwrap();
+            assert_eq!(active.duration, 960.0);
+            assert_eq!(active.current_time, 713.86);
+            assert_eq!(active.phase, "playing");
+        }
+
+        // 模拟该较短片段触发 ended(500/500)，绝不能把 960s 的课程误判为完播
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|ended|500.0|500.0",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        {
+            let state = runtime.lock().unwrap_or_else(|error| error.into_inner());
+            let active = state.active.get("merchant").unwrap();
+            assert_eq!(active.phase, "playing");
+        }
+
+        // 真正播放到 960s 结尾时才允许进入 ended
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|ended|960.0|960.0",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        {
+            let state = runtime.lock().unwrap_or_else(|error| error.into_inner());
+            let active = state.active.get("merchant").unwrap();
+            assert_eq!(active.phase, "ended");
+        }
+    }
+
+    #[test]
+    fn kind_slides_event_promotes_merchant_video_to_slides() {
+        let captures = Arc::new(Mutex::new(CaptureExchange::default()));
+        let runtime = Arc::new(Mutex::new(RuntimeState::default()));
+        let started = now() - 5;
+        runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+            .insert(
+                "merchant".to_string(),
+                ActiveCourse {
+                    course_id: "c-0209".to_string(),
+                    topic_id: "t-364644".to_string(),
+                    provider: Provider::Merchant,
+                    kind: "video".to_string(),
+                    course_title: "银杏群英汇（第1期）0209".to_string(),
+                    started_at: started,
+                    phase: "opening".to_string(),
+                    phase_since: started,
+                    last_media_at: started,
+                    last_progress_at: started,
+                    last_advanced_time: 713.86,
+                    current_time: 713.86,
+                    duration: 960.0,
+                },
+            );
+
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|kind_slides|75.0|100.0",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        let state = runtime.lock().unwrap_or_else(|error| error.into_inner());
+        let active = state.active.get("merchant").unwrap();
+        assert_eq!(active.kind, "slides");
+        assert_eq!(active.phase, "playing");
+        assert_eq!(active.current_time, 75.0);
+        assert_eq!(active.duration, 100.0);
+
+        let js = bridge_script(Provider::Merchant, 2.0, true);
+        assert!(js.contains("detectMerchantSlidesReader"));
+        assert!(js.contains("kind_slides"));
     }
 
     #[test]
@@ -9613,6 +10102,8 @@ mod tests {
             progress: 0.0,
             total_count: 2,
             completed_count: 0,
+            is_expired: false,
+            end_time_text: String::new(),
             courses: vec![
                 PageCourseCapture {
                     external_id: "01 总公司_01. 系统登录—SSO单点登录".into(),
@@ -9948,6 +10439,8 @@ mod tests {
             progress: 0.0,
             total_count: 2,
             completed_count: 0,
+            is_expired: false,
+            end_time_text: String::new(),
             courses: vec![
                 PageCourseCapture {
                     external_id: "c-parent".into(),
@@ -10099,6 +10592,8 @@ mod tests {
                 progress: 0.0,
                 total_count: 1,
                 completed_count: 0,
+                is_expired: false,
+                end_time_text: String::new(),
                 courses: vec![PageCourseCapture {
                     external_id: "p1".into(),
                     title: "通用文字类AI工具".into(),
@@ -10197,6 +10692,8 @@ mod tests {
                 progress: 0.0,
                 total_count: 2,
                 completed_count: 0,
+                is_expired: false,
+                end_time_text: String::new(),
                 courses: vec![
                     PageCourseCapture {
                         external_id: "f1".into(),
@@ -10249,6 +10746,145 @@ mod tests {
         assert_eq!(
             next_pending(&f.path, Some(Provider::Merchant)).unwrap().unwrap().title,
             "人工智能赋能产业创新发展"
+        );
+    }
+
+    #[test]
+    fn expired_topic_blocked_and_sync_preserves_slides_kind() {
+        let expired = PageTopicCapture {
+            title: "DeepSeek AI领导力系列课程".into(),
+            url: "https://ysstudy.lzdxedu.com/study/omo/detail?planId=1".into(),
+            is_expired: true,
+            end_time_text: "2025-12-31 23:59".into(),
+            ..Default::default()
+        };
+        let import_err = format_expired_topic_error(&expired, false).unwrap();
+        assert!(import_err.contains("已结束"));
+        assert!(import_err.contains("2025-12-31 23:59"));
+        assert!(import_err.contains("已跳过导入"));
+
+        let sync_err = format_expired_topic_error(&expired, true).unwrap();
+        assert!(sync_err.contains("已保留历史记录"));
+
+        let js = merchant_capture_script("req_exp");
+        assert!(js.contains("isExpired: isTopicExpired"));
+        assert!(js.contains("endTimeText"));
+        assert!(js.contains("parseLocalDateTs"));
+
+        // 验证同步专题时保留运行时已纠偏为 slides 的课程类型
+        let f = QueueFixture::new();
+        let conn = Connection::open(&f.path).unwrap();
+        conn.execute("DELETE FROM video_topics", []).unwrap();
+        drop(conn);
+        let make_cap = |kind: &str| PageTopicCapture {
+            title: "银杏数智赋能专项培训（2026）".into(),
+            url: "https://ysstudy.lzdxedu.com/study/omo/detail?planId=364644".into(),
+            progress: 75.0,
+            total_count: 1,
+            completed_count: 0,
+            is_expired: false,
+            end_time_text: String::new(),
+            courses: vec![PageCourseCapture {
+                external_id: "c-0209".into(),
+                title: "银杏群英汇（第1期）0209".into(),
+                url: "".into(),
+                locator: "".into(),
+                section_title: "01第1期".into(),
+                kind: kind.into(),
+                duration_seconds: 960,
+                progress: 75.0,
+                completed: false,
+            }],
+        };
+        let s1 = import_capture(&f.state, Provider::Merchant, make_cap("slides")).unwrap();
+        let _ = import_capture(&f.state, Provider::Merchant, make_cap("video")).unwrap();
+        let conn = Connection::open(&f.path).unwrap();
+        let saved_kind: String = conn
+            .query_row(
+                "SELECT kind FROM video_courses WHERE topic_id=?1 AND external_id='c-0209'",
+                params![s1.topic_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_kind, "slides");
+
+        // 验证关闭 PPT 自动学习开关时，next_pending_with_mode 会自动跳过 slides/material 仅调度 video
+        assert!(next_pending_with_mode(&f.path, Some(Provider::Merchant), true).unwrap().is_some());
+        assert!(next_pending_with_mode(&f.path, Some(Provider::Merchant), false).unwrap().is_none());
+    }
+
+    #[test]
+    fn material_percent_and_simulated_duration_never_mix() {
+        let captures = Arc::new(Mutex::new(CaptureExchange::default()));
+        let runtime = Arc::new(Mutex::new(RuntimeState::default()));
+        let started = now() - 20;
+        runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+            .insert(
+                "merchant".to_string(),
+                ActiveCourse {
+                    course_id: "c-ppt-v2".to_string(),
+                    topic_id: "t-ppt".to_string(),
+                    provider: Provider::Merchant,
+                    kind: "slides".to_string(),
+                    course_title: "02. 规范决策议事机制培训V2".to_string(),
+                    started_at: started,
+                    phase: "playing".to_string(),
+                    phase_since: started,
+                    last_media_at: started,
+                    last_progress_at: started,
+                    last_advanced_time: 66.0,
+                    current_time: 66.0,
+                    duration: 600.0,
+                },
+            );
+
+        // 从模拟计时(66/600)首次切到真实百分比(5/100)，必须重置为 5/100，绝不能算出假 66/100
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|timeupdate|5.0|100.0",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        {
+            let state = runtime.lock().unwrap_or_else(|error| error.into_inner());
+            let active = state.active.get("merchant").unwrap();
+            assert_eq!(active.duration, 100.0);
+            assert_eq!(active.current_time, 5.0);
+        }
+
+        // 升至 100/100 后，再收到 180/600 的模拟包必须忽略，绝不能跳回 180/600=30%
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|timeupdate|100.0|100.0",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|timeupdate|180.0|600.0",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        {
+            let state = runtime.lock().unwrap_or_else(|error| error.into_inner());
+            let active = state.active.get("merchant").unwrap();
+            assert_eq!(active.duration, 100.0);
+            assert_eq!(active.current_time, 100.0);
+        }
+
+        // 收到 ended(100/100) 后正常完播
+        assert!(handle_bridge_title(
+            "MTOOL_MEDIA|merchant|ended|100.0|100.0",
+            Provider::Merchant,
+            &captures,
+            &runtime,
+        ));
+        assert_eq!(
+            runtime.lock().unwrap_or_else(|error| error.into_inner()).active.get("merchant").unwrap().phase,
+            "ended"
         );
     }
 }
